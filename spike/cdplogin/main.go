@@ -1,13 +1,25 @@
-// Command cdplogin is spike T02: prove we can drive a normal (non-automated)
-// Brave window through a manual Google sign-in, capture the resulting session
-// cookies over CDP, and use them for one authenticated InnerTube call.
+// Command cdplogin is spike T02: capture a Google session for authenticated
+// InnerTube use WITHOUT ever signing in while remote debugging is attached.
+//
+// Two-phase design (REPORT.md explains why — Google's risk engine showed
+// "This browser or app may not be secure" when sign-in happened under an
+// active --remote-debugging-port on a fresh profile):
+//
+//	Phase 1: the human signs in (2FA included) in an ordinary Brave window
+//	  launched with NO debugging flag. Completion is detected by reading
+//	  cookie NAMES from the profile's SQLite cookie store — names are
+//	  plaintext even though values are encrypted at rest.
+//	Phase 2: after the window is closed, the SAME profile is relaunched WITH
+//	  --remote-debugging-port=0, cookies are read decrypted over CDP, and an
+//	  authenticated WEB_REMIX InnerTube search proves they work.
+//
+// --warm skips phase 1 by copying the user's existing signed-in default
+// Brave profile (Brave must be closed first). --capture-only skips phase 1
+// on a profile that is already signed in.
 //
 // Security invariant: this program never prints cookie values, the SAPISID
-// secret, or the computed Authorization header — only cookie names, counts,
-// booleans, HTTP statuses, and page URLs.
-//
-// It blocks until a human completes sign-in (including 2FA) in the Brave
-// window it opens; that is by design — see README.md.
+// secret, or the Authorization header — only names, counts, booleans,
+// HTTP statuses, and URLs.
 package main
 
 import (
@@ -15,12 +27,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,6 +43,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,32 +53,44 @@ import (
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
+	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
 )
 
-// Constants are named (no magic numbers) so the spike's exact parameters are
-// auditable in one place — REPORT.md quotes them.
+// Named constants keep every tunable of the spike auditable in one place —
+// REPORT.md quotes them.
 const (
-	// loginURL lands on Google's ServiceLogin and, after a successful
-	// sign-in, continues to music.youtube.com (same flow ytm-rs expects).
+	// loginURL lands on Google ServiceLogin and continues to
+	// music.youtube.com after a successful sign-in (ytm-rs flow).
 	loginURL = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
 
-	musicURLPrefix = "https://music.youtube.com/"
+	// musicURL is phase 2's landing page: no login happens there, it just
+	// gives the debug session a meaningful target.
+	musicURL = "https://music.youtube.com/"
 
-	// pollInterval is how often the cookie store and page URLs are sampled.
 	pollInterval = 2 * time.Second
 
-	// devToolsLineTimeout bounds the wait for Chromium's
-	// "DevTools listening on ws://..." stderr line after launch.
+	phase1DefaultWait = 10 * time.Minute
+	// phase1HintAfter is when we warn about the unobservable
+	// "browser may not be secure" interstitial (phase 1 has no CDP, so the
+	// page content cannot be inspected — see REPORT.md).
+	phase1HintAfter = 3 * time.Minute
+	// phase1Heartbeat is how often the waiting line is repeated even
+	// when nothing changed, so the operator knows we are alive.
+	phase1Heartbeat = 10 * time.Second
+
 	devToolsLineTimeout = 30 * time.Second
+	httpTimeout         = 10 * time.Second
 
-	httpTimeout = 10 * time.Second
-
-	// cookieFetchFailureLimit consecutive CDP failures before we re-attach
-	// to a fresh page target (the human may have closed the tab).
+	// cookieFetchFailureLimit consecutive CDP failures before re-attaching
+	// to a fresh page target.
 	cookieFetchFailureLimit = 3
 
-	// braveGracePeriod is how long SIGTERM gets before SIGKILL on cleanup.
 	braveGracePeriod = 5 * time.Second
+	// profileUnlockWait bounds the wait for Chromium to release its
+	// profile singleton lock after phase 1 closes.
+	profileUnlockWait = 5 * time.Second
+	// unlockPoll is how often the singleton lock is re-checked.
+	unlockPoll = 200 * time.Millisecond
 
 	innerTubeEndpoint   = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
 	innerTubeClientName = "WEB_REMIX"
@@ -72,25 +99,44 @@ const (
 	innerTubeHL            = "en"
 	innerTubeGL            = "US"
 
-	// sapisidHashScope is the origin string folded into the SAPISIDHASH
-	// signature; it must match the API host we call.
+	// sapisidHashScope is the origin folded into the SAPISIDHASH signature;
+	// it must match the API host we call.
 	sapisidHashScope = "https://music.youtube.com"
 
-	// userAgent imitates a current desktop Chrome so Google does not flag
-	// the requests as a non-browser client.
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 
-	// maxVerifyBody bounds how much of a response body we read when
-	// checking for USER_SESSION_ID / decoding JSON.
+	// maxVerifyBody bounds how much response body is read when checking
+	// for USER_SESSION_ID / decoding JSON.
 	maxVerifyBody = 4 << 20 // 4 MiB
+
+	// progressEvery is how many copied files pass between warm-copy logs.
+	progressEvery = 5000
 )
 
-// sapisidNames are the cookie names that carry the SAPISID secret; any one of
-// them is sufficient to compute SAPISIDHASH (they share the same value).
+// Process exit codes, documented in README.md.
+const (
+	exitOK              = 0
+	exitVerifyFailed    = 1
+	exitPhase1Timeout   = 2
+	exitPhase2Failed    = 3
+	exitPhase1Closed    = 4
+	exitWarmPrecondFail = 5
+	exitInterrupted     = 130
+)
+
+// sapisidNames are the cookies carrying the SAPISID secret; any one of them
+// suffices for SAPISIDHASH (they share the same value). Phase 1 watches for
+// exactly these names — presence is the sign-in success condition, mirroring
+// ytm-rs.
 var sapisidNames = []string{"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"}
 
-// cookieFetchURLs are sampled by the Network.getCookies fallback so cookies
-// for both the Google login origin and the YouTube destinations are visible.
+// phase1WatchNames is the SQL IN-list for the cookie-NAME poll: the primary
+// SAPISID-family cookies plus LOGIN_INFO as the secondary "reached YouTube
+// after login" signal.
+var phase1WatchNames = []string{"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "LOGIN_INFO"}
+
+// cookieFetchURLs are sampled by the Network.getCookies CDP fallback so
+// cookies for both Google and YouTube origins are visible.
 var cookieFetchURLs = []string{
 	"https://accounts.google.com/",
 	"https://www.google.com/",
@@ -98,16 +144,45 @@ var cookieFetchURLs = []string{
 	"https://www.youtube.com/",
 }
 
+// warmExcludedDirs are never copied in warm mode: caches dwarf the profile
+// and carry no session state. Service Worker is excluded for speed too —
+// cookies live in the cookie DB, not in SW storage.
+var warmExcludedDirs = map[string]bool{
+	"Cache":            true,
+	"Code Cache":       true,
+	"GPUCache":         true,
+	"Service Worker":   true,
+	"GrShaderCache":    true,
+	"ShaderCache":      true,
+	"DawnGraphiteCache": true,
+	"DawnWebGPUCache":  true,
+}
+
+// warmExcludedFiles are singleton/lock files that must not carry over into
+// the copied profile (they point at the old browser instance).
+var warmExcludedFiles = map[string]bool{
+	"SingletonLock":    true,
+	"SingletonSocket":  true,
+	"SingletonCookie":  true,
+	"DevToolsActivePort": true,
+}
+
+// errNoSuchDB signals "cookie database not created yet" — normal during the
+// first seconds of a fresh profile, not an error to shout about.
+var errNoSuchDB = errors.New("cookie database not created yet")
+
 func main() {
 	os.Exit(run())
 }
 
-// run is separated from main so deferred cleanup (killing Brave, detaching
+// run is separate from main so deferred cleanup (closing Brave, detaching
 // chromedp) executes on every exit path — os.Exit skips defers.
 func run() int {
-	profile := flag.String("profile", "", "reuse this Brave profile directory instead of creating a fresh temp dir")
-	keepBrowser := flag.Bool("keep-browser", false, "leave Brave running when the program exits")
-	wait := flag.Duration("wait", 15*time.Minute, "max time to wait for the human to finish Google sign-in")
+	profile := flag.String("profile", "", "reuse this profile directory instead of creating a fresh temp dir")
+	warm := flag.Bool("warm", false, "skip phase 1: copy the existing signed-in default Brave profile (Brave must be closed first)")
+	captureOnly := flag.Bool("capture-only", false, "skip phase 1: run phase 2 capture on an existing, already signed-in profile dir")
+	wait := flag.Duration("wait", phase1DefaultWait, "phase 1 timeout waiting for Google sign-in")
+	keepBrowser := flag.Bool("keep-browser", false, "leave Brave running after phase 2 finishes")
 	flag.Parse()
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -119,226 +194,388 @@ func run() int {
 		profileDir, err = os.MkdirTemp("", "cdplogin-profile-")
 		if err != nil {
 			logf("[setup] FATAL: create profile dir: %v", err)
-			return 1
+			return exitPhase2Failed
 		}
 	} else if err := os.MkdirAll(profileDir, 0o700); err != nil {
 		logf("[setup] FATAL: create profile dir: %v", err)
-		return 1
+		return exitPhase2Failed
 	}
 	logf("[setup] profile dir: %s", profileDir)
-	logf("[setup] login URL: %s", loginURL)
+	logf("[setup] modes: warm=%v capture_only=%v phase1_wait=%s", *warm, *captureOnly, *wait)
 
-	// Launch Brave exactly as REPORT.md documents: dedicated profile,
-	// ephemeral debug port, no first-run noise, DBS-related features off,
-	// and NO automation flags so Google treats it as a normal browser.
-	brave, stderrLines, err := launchBrave(profileDir)
+	if *warm {
+		if err := prepareWarmProfile(profileDir); err != nil {
+			logf("[warm] FAILED: %v", err)
+			return exitWarmPrecondFail
+		}
+		logf("[setup] phase 1 skipped: warm profile ready")
+	} else if *captureOnly {
+		logf("[setup] phase 1 skipped: capture-only mode")
+	} else {
+		if code := phase1(rootCtx, profileDir, *wait); code != exitOK {
+			return code
+		}
+	}
+	return phase2(rootCtx, profileDir, *keepBrowser)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: ordinary sign-in window, no debugging, cookie-NAME watch.
+// ---------------------------------------------------------------------------
+
+// phase1 launches Brave with NO remote-debugging flag and waits for the
+// human to complete Google sign-in + 2FA. Success is a SAPISID-family
+// cookie NAME appearing in the profile's SQLite cookie store; the window is
+// then closed gracefully so the profile is unlocked for phase 2.
+func phase1(ctx context.Context, profileDir string, wait time.Duration) int {
+	logf("[phase1] entering phase 1: ordinary sign-in window, NO remote debugging")
+	fmt.Println("Phase 1: complete Google sign-in + 2FA in the Brave window (no debugging attached). Waiting...")
+
+	brave, _, err := launchBrave(profileDir, loginURL, false)
 	if err != nil {
-		logf("[setup] FATAL: launch brave: %v", err)
-		return 1
+		logf("[phase1] FATAL: launch brave: %v", err)
+		return exitPhase2Failed
 	}
 	closed := false
 	defer func() {
 		if !closed {
-			stopBrave(brave)
+			closeBrowser(profileDir, brave)
+		}
+	}()
+
+	start := time.Now()
+	deadline := start.Add(wait)
+	hinted := false
+	lastState := ""
+	lastPrint := time.Time{}
+
+	for {
+		if ctx.Err() != nil {
+			logf("[phase1] interrupted after %s (signal)", time.Since(start).Round(time.Second))
+			return exitInterrupted
+		}
+
+		// Did the human close the window before sign-in was detected?
+		if !browserAlive(profileDir, brave) {
+			logf("[phase1] FAILED: the Brave window was closed before sign-in was detected.")
+			logf("[phase1] If Google showed \"This browser or app may not be secure\", rerun with --warm (close Brave first) to copy your existing signed-in profile.")
+			return exitPhase1Closed
+		}
+
+		dbPath := cookieDBPath(profileDir)
+		names, err := readCookieNames(dbPath)
+		dbState := "missing"
+		if err == nil {
+			dbState = "ready"
+		} else if !errors.Is(err, errNoSuchDB) {
+			dbState = "error: " + err.Error()
+		}
+
+		sapisid := false
+		for _, n := range sapisidNames {
+			if names[n] {
+				sapisid = true
+				break
+			}
+		}
+		loginInfo := names["LOGIN_INFO"]
+
+		state := fmt.Sprintf("sapisid=%v login_info=%v", sapisid, loginInfo)
+		if state != lastState || time.Since(lastPrint) >= phase1Heartbeat {
+			logf("[phase1] waiting: cookie_db=%s %s", dbState, state)
+			lastState, lastPrint = state, time.Now()
+		}
+
+		if sapisid {
+			logf("[phase1] sign-in detected: SAPISID-family cookie present (login_info=%v, elapsed=%s)",
+				loginInfo, time.Since(start).Round(time.Second))
+			break
+		}
+
+		if !hinted && time.Since(start) >= phase1HintAfter {
+			hinted = true
+			fmt.Println("Phase 1 hint: if Google showed \"This browser or app may not be secure\", close the window; we will fall back to copying your existing signed-in Brave profile (warm-profile mode) — rerun with --warm.")
+		}
+
+		if time.Now().After(deadline) {
+			logf("[phase1] TIMEOUT: no sign-in after %s — closing the window.", time.Since(start).Round(time.Second))
+			logf("[phase1] If Google showed \"This browser or app may not be secure\", rerun with --warm (close Brave first).")
+			logf("[phase1] If you finished signing in elsewhere, rerun with -capture-only -profile %s", profileDir)
+			closeBrowser(profileDir, brave)
+			closed = true
+			return exitPhase1Timeout
+		}
+
+		select {
+		case <-ctx.Done():
+			logf("[phase1] interrupted after %s (signal)", time.Since(start).Round(time.Second))
+			return exitInterrupted
+		case <-time.After(pollInterval):
+		}
+	}
+
+	// Success: close the window so the profile singleton lock is released
+	// before phase 2 relaunches the same profile.
+	logf("[phase1] closing the sign-in window (SIGTERM, %s grace, then SIGKILL)", braveGracePeriod)
+	closeBrowser(profileDir, brave)
+	closed = true
+	if err := waitProfileUnlocked(profileDir, profileUnlockWait); err != nil {
+		logf("[phase1] WARNING: %v — phase 2 may fail to start", err)
+	}
+	logf("[phase1] done: profile is signed in and unlocked (%s)", profileDir)
+	return exitOK
+}
+
+// cookieDBPath returns the Chromium cookie DB. M117+ (Brave 158 included)
+// keeps it in Default/Network/Cookies; older layouts use Default/Cookies.
+// The expected new location is returned when neither exists yet so the
+// caller can keep polling a fresh profile.
+func cookieDBPath(profileDir string) string {
+	for _, rel := range []string{
+		filepath.Join("Default", "Network", "Cookies"),
+		filepath.Join("Default", "Cookies"),
+	} {
+		p := filepath.Join(profileDir, rel)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return filepath.Join(profileDir, "Default", "Network", "Cookies")
+}
+
+// readCookieNames reads only cookie NAMES from the profile's SQLite store.
+// Values are encrypted at rest (os_crypt / keyring), but names are
+// plaintext — all phase 1 needs. The DB is opened read-only with a busy
+// timeout so Brave's own writes are never blocked or disturbed.
+func readCookieNames(dbPath string) (map[string]bool, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, errNoSuchDB
+	}
+	// file: URI so SQLite applies mode=ro itself (a plain path would open
+	// read-write). _pragma is executed by the driver after opening.
+	dsn := (&url.URL{Scheme: "file", Path: dbPath}).String() +
+		"?mode=ro&_pragma=busy_timeout(2000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	query := fmt.Sprintf("SELECT name FROM cookies WHERE name IN (%s)",
+		quoteList(phase1WatchNames))
+	rows, err := db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	found := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		found[n] = true
+	}
+	return found, rows.Err()
+}
+
+// quoteList renders constant cookie names as a SQL IN-list. The inputs are
+// compile-time constants of this program, never user input.
+func quoteList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, s := range items {
+		quoted[i] = "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: relaunch under remote debugging, CDP capture, InnerTube verify.
+// ---------------------------------------------------------------------------
+
+// phase2 relaunches the signed-in profile WITH remote debugging, captures
+// cookies over CDP (decrypted — the whole point of CDP), prints names only,
+// and proves them with an authenticated InnerTube search.
+func phase2(ctx context.Context, profileDir string, keepBrowser bool) int {
+	logf("[phase2] entering phase 2: relaunching the same profile WITH remote debugging (no login happens here)")
+
+	brave, stderrLines, err := launchBrave(profileDir, musicURL, true)
+	if err != nil {
+		logf("[phase2] FATAL: launch brave: %v", err)
+		return exitPhase2Failed
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			closeBrowser(profileDir, brave)
 		}
 	}()
 
 	wsURL, err := waitForDevToolsWS(stderrLines, profileDir)
 	if err != nil {
-		logf("[setup] FATAL: %v", err)
-		return 1
+		logf("[phase2] FATAL: %v", err)
+		return exitPhase2Failed
 	}
 	port, err := portFromWSURL(wsURL)
 	if err != nil {
-		logf("[setup] FATAL: %v", err)
-		return 1
+		logf("[phase2] FATAL: %v", err)
+		return exitPhase2Failed
 	}
-	logf("[setup] CDP port: %s (from %s)", port, wsURL)
+	logf("[phase2] CDP port: %s", port)
 
 	// /json/version is the canonical way to learn the browser websocket
-	// URL; the stderr line is the fallback (spec requires trying it).
+	// URL; the stderr DevTools line is the fallback.
 	browserWS, err := fetchBrowserWSURL(port)
 	if err != nil {
-		logf("[setup] /json/version failed (%v); falling back to stderr DevTools URL", err)
+		logf("[phase2] /json/version failed (%v); falling back to stderr DevTools URL", err)
 		browserWS = wsURL
 	} else {
-		logf("[setup] /json/version OK — browser endpoint discovered")
+		logf("[phase2] /json/version OK — browser endpoint discovered")
 	}
 
 	tgt, err := pickPageTarget(port)
 	if err != nil {
-		logf("[setup] FATAL: list targets: %v", err)
-		return 1
+		logf("[phase2] FATAL: list targets: %v", err)
+		return exitPhase2Failed
 	}
-	logf("[setup] attaching to target %s (%s)", tgt.ID, truncate(tgt.URL, 80))
+	logf("[phase2] attaching to target %s (%s)", tgt.ID, truncate(tgt.URL, 80))
 
-	allocCtx, allocCancel := remote.NewAllocator(rootCtx, browserWS)
+	allocCtx, allocCancel := remote.NewAllocator(ctx, browserWS)
 	defer allocCancel()
-
-	// WithTargetID attaches to the human's login tab instead of opening a
-	// second tab; WithDetachOnCancel stops cleanup from closing their tab.
+	// WithTargetID attaches to the launched tab instead of opening a
+	// second one; WithDetachOnCancel stops cleanup from closing it.
 	tabCtx, tabCancel := chromedp.NewContext(allocCtx,
 		chromedp.WithTargetID(target.ID(tgt.ID)),
 		chromedp.WithDetachOnCancel(),
 	)
 	defer tabCancel()
 
-	waitCtx, waitCancel := context.WithTimeout(rootCtx, *wait)
-	defer waitCancel()
-
-	cookies, mechanism, _, timedOut := pollForSignIn(waitCtx, port, tabCtx, &tabCancel, allocCtx)
-	if timedOut {
-		logf("[capture] TIMEOUT after %s: sign-in never completed. The Brave window stays open until you close it.", *wait)
-		logf("[capture] Check: did the window reach music.youtube.com? Was a Google account signed in?")
-		return 2
+	cookies, mechanism, err := fetchCookiesWithRetry(tabCtx, port, allocCtx, &tabCancel)
+	if err != nil {
+		logf("[phase2] FATAL: cookie capture over CDP failed: %v", err)
+		return exitPhase2Failed
 	}
-	logf("[capture] sign-in detected via CDP (%s)", mechanism)
 
-	// Names and counts only — values never leave memory.
-	names := cookieNames(cookies)
-	logf("[capture] %d cookies captured", len(names))
-	logf("[capture] cookie names: %s", strings.Join(names, ", "))
+	// Filter to the Google/YouTube cookie scope; print NAMES only.
+	filtered := filterCookies(cookies, "google.com", "youtube.com")
+	names := cookieNames(filtered)
+	logf("[phase2] captured %d google/youtube cookies of %d total, via %s", len(names), len(cookies), mechanism)
+	logf("[phase2] cookie names: %s", strings.Join(names, ", "))
 
 	ck := youtubeCookieHeader(cookies)
 	if ck == "" {
-		logf("[verify] FATAL: no youtube.com-scoped cookies captured")
-		return 1
+		logf("[phase2] FATAL: no youtube.com-scoped cookies in the profile — is it signed in?")
+		printSummary(profileDir, names, "verified: FAILED (no youtube cookies)", 0)
+		return exitVerifyFailed
 	}
 
-	// Verification 1 (light): plain GET www.youtube.com must embed a
-	// signed-in session marker.
-	homeStatus, homeOK, homeErr := verifyYouTubeHome(rootCtx, ck)
+	// Light check first (ytm-rs style): plain GET must embed a session.
+	homeStatus, homeOK, homeErr := verifyYouTubeHome(ctx, ck)
 	if homeErr != nil {
-		logf("[verify] GET https://www.youtube.com/ error: %v", homeErr)
+		logf("[phase2] GET https://www.youtube.com/ error: %v", homeErr)
 	} else {
-		logf("[verify] GET https://www.youtube.com/ -> status=%d user_session_id=%v", homeStatus, homeOK)
+		logf("[phase2] GET https://www.youtube.com/ -> status=%d user_session_id=%v", homeStatus, homeOK)
 	}
 
-	// Verification 2 (the real one): authenticated InnerTube search.
+	// The real proof: authenticated WEB_REMIX InnerTube search.
 	sapisid, sapisidName := sapisidValue(cookies)
 	if sapisid == "" {
-		logf("[verify] FATAL: no SAPISID-family cookie; cannot build SAPISIDHASH")
-		return 1
+		logf("[phase2] FATAL: no SAPISID-family cookie — cannot build SAPISIDHASH")
+		printSummary(profileDir, names, "verified: FAILED (no SAPISID)", 0)
+		return exitVerifyFailed
 	}
 	ts := time.Now().Unix()
 	// authz holds the Authorization secret; it is deliberately never logged.
 	authz := fmt.Sprintf("SAPISIDHASH %d_%s", ts, sapisidHash(ts, sapisid))
-	logf("[verify] SAPISIDHASH computed from cookie %s (ts=%d, value redacted)", sapisidName, ts)
+	logf("[phase2] SAPISIDHASH computed from cookie %s (ts=%d, value redacted)", sapisidName, ts)
 
-	searchStatus, searchOK, searchErr := verifyInnerTubeSearch(rootCtx, ck, authz)
+	searchStatus, searchOK, searchErr := verifyInnerTubeSearch(ctx, ck, authz)
 	if searchErr != nil {
-		logf("[verify] POST youtubei/v1/search error: %v", searchErr)
+		logf("[phase2] POST youtubei/v1/search error: %v", searchErr)
 	} else {
-		logf("[verify] POST %s -> status=%d contents_present=%v", innerTubeEndpoint, searchStatus, searchOK)
+		logf("[phase2] POST %s -> status=%d contents_present=%v", innerTubeEndpoint, searchStatus, searchOK)
 	}
 
+	verdict := "verified: FAILED"
 	if searchOK {
-		logf("[verify] VERIFIED: authenticated InnerTube call succeeded")
-	} else {
-		logf("[verify] NOT VERIFIED: InnerTube call did not return 200 with contents")
+		verdict = "verified: OK"
 	}
+	printSummary(profileDir, names, verdict, searchStatus)
 
-	if *keepBrowser {
-		closed = true
-		logf("[done] Brave left running (profile: %s) — close the window yourself when finished", profileDir)
+	if keepBrowser {
+		stopped = true
+		logf("[phase2] Brave left running (profile: %s) — close the window yourself when finished", profileDir)
 	} else {
-		logf("[done] stopping Brave (profile kept at %s; rerun with -profile to reuse the session)", profileDir)
+		logf("[phase2] stopping Brave (profile kept at %s)", profileDir)
 	}
 	if searchOK {
-		return 0
+		return exitOK
 	}
-	return 1
+	return exitVerifyFailed
 }
 
-// pollForSignIn samples the cookie store and page URLs every pollInterval
-// until the sign-in success condition holds (SAPISID-family cookie AND
-// (VISITOR_INFO1_LIVE or LOGIN_INFO) AND a visit to music.youtube.com —
-// mirroring ytm-rs plus the navigation the ServiceLogin continue URL
-// performs). Returns timedOut=true if waitCtx expires first.
-func pollForSignIn(waitCtx context.Context, port string, tabCtx context.Context, tabCancel *context.CancelFunc, allocCtx context.Context) ([]*network.Cookie, string, bool, bool) {
-	var (
-		cookies      []*network.Cookie
-		mechanism    string
-		musicVisited bool
-		fetchErrs    int
-	)
-	for {
-		if err := waitCtx.Err(); err != nil {
-			return cookies, mechanism, musicVisited, true
-		}
-
-		pages, err := fetchPageTargets(port)
-		if err != nil {
-			logf("[poll] cannot list page targets: %v (is the Brave window still open?)", err)
-		} else {
-			if anyPageHasPrefix(pages, musicURLPrefix) {
-				if !musicVisited {
-					logf("[poll] navigation observed: %s", musicURLPrefix)
-				}
-				musicVisited = true
-			}
-		}
-
-		cs, mech, err := fetchCookies(tabCtx)
-		if err != nil {
-			fetchErrs++
-			logf("[poll] cookie fetch failed (%d/%d): %v", fetchErrs, cookieFetchFailureLimit, err)
-			if fetchErrs >= cookieFetchFailureLimit {
-				// The human may have closed the tab; re-attach to
-				// whatever page is open now.
-				(*tabCancel)()
-				if tgt, terr := pickPageTarget(port); terr == nil {
-					logf("[poll] re-attaching to target %s (%s)", tgt.ID, truncate(tgt.URL, 80))
-					newCtx, newCancel := chromedp.NewContext(allocCtx,
-						chromedp.WithTargetID(target.ID(tgt.ID)),
-						chromedp.WithDetachOnCancel(),
-					)
-					tabCtx, *tabCancel = newCtx, newCancel
-					fetchErrs = 0
-				} else {
-					logf("[poll] re-attach failed: %v", terr)
-				}
-			}
-		} else {
-			fetchErrs = 0
-			cookies, mechanism = cs, mech
-
-			sapisid := hasAnyCookie(cs, sapisidNames...)
-			visitor := hasCookie(cs, "VISITOR_INFO1_LIVE")
-			loginInfo := hasCookie(cs, "LOGIN_INFO")
-			// secure1psid is logged as an extra confidence signal only;
-			// the success condition below follows the ytm-rs spec.
-			secure1psid := hasCookie(cs, "__Secure-1PSID") || hasCookie(cs, "SID")
-
-			logf("[poll] page=%s cookies=%d via=%s sapisid=%v visitor_info1_live=%v login_info=%v signed_in_sid=%v music_visited=%v",
-				pageSummary(pages), len(cs), mech, sapisid, visitor, loginInfo, secure1psid, musicVisited)
-
-			if sapisid && (visitor || loginInfo) && musicVisited {
-				return cs, mech, musicVisited, false
-			}
-		}
-
-		select {
-		case <-waitCtx.Done():
-			return cookies, mechanism, musicVisited, true
-		case <-time.After(pollInterval):
-		}
-	}
+// printSummary is the plain-text end-of-run report required by the spike.
+func printSummary(profileDir string, names []string, verdict string, status int) {
+	fmt.Println("=== SUMMARY ===")
+	fmt.Printf("profile: %s\n", profileDir)
+	fmt.Printf("cookies captured (google.com + youtube.com): %d\n", len(names))
+	fmt.Printf("cookie names: %s\n", strings.Join(names, ", "))
+	fmt.Printf("verification (InnerTube search): %s (HTTP %d)\n", verdict, status)
+	fmt.Println("================")
 }
 
-// launchBrave starts Brave with a dedicated profile and ephemeral debug port
-// and returns the process plus a channel streaming its stderr (the DevTools
-// line lives there). stdout is discarded — Brave writes nothing useful there.
-func launchBrave(profileDir string) (*exec.Cmd, <-chan string, error) {
+// fetchCookiesWithRetry reads the browser cookie store over CDP, re-attaching
+// to a fresh page target if the tab disappears (the human may close it).
+func fetchCookiesWithRetry(tabCtx context.Context, port string, allocCtx context.Context, tabCancel *context.CancelFunc) ([]*network.Cookie, string, error) {
+	var lastErr error
+	for attempt := 0; attempt < cookieFetchFailureLimit; attempt++ {
+		cookies, mechanism, err := fetchCookies(tabCtx)
+		if err == nil {
+			return cookies, mechanism, nil
+		}
+		lastErr = err
+		logf("[phase2] cookie fetch failed (%d/%d): %v", attempt+1, cookieFetchFailureLimit, err)
+
+		(*tabCancel)()
+		tgt, terr := pickPageTarget(port)
+		if terr != nil {
+			lastErr = fmt.Errorf("list targets: %w", terr)
+			break
+		}
+		logf("[phase2] re-attaching to target %s (%s)", tgt.ID, truncate(tgt.URL, 80))
+		newCtx, newCancel := chromedp.NewContext(allocCtx,
+			chromedp.WithTargetID(target.ID(tgt.ID)),
+			chromedp.WithDetachOnCancel(),
+		)
+		tabCtx, *tabCancel = newCtx, newCancel
+	}
+	return nil, "", lastErr
+}
+
+// ---------------------------------------------------------------------------
+// Brave launch / lifecycle.
+// ---------------------------------------------------------------------------
+
+// launchBrave starts Brave with a dedicated profile. With debug=true it
+// also passes --remote-debugging-port=0 (phase 2 only — phase 1 must run
+// with NO debugging flag or Google's risk engine rejects the sign-in).
+// Returns the process plus a channel streaming stderr (the DevTools line
+// lives there; stdout is discarded).
+func launchBrave(profileDir, pageURL string, debug bool) (*exec.Cmd, <-chan string, error) {
 	args := []string{
 		"--user-data-dir=" + profileDir,
-		"--remote-debugging-port=0",
+	}
+	if debug {
+		args = append(args, "--remote-debugging-port=0")
+	}
+	args = append(args,
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials",
-		loginURL,
-	}
-	logf("[setup] brave flags: %s", strings.Join(args[:len(args)-1], " "))
+		pageURL,
+	)
+	logf("[launch] brave flags: %s", strings.Join(args[:len(args)-1], " "))
 	brave := exec.Command("brave", args...)
 	// Own process group so cleanup can kill Brave and all its children
 	// without touching our own group.
@@ -355,7 +592,13 @@ func launchBrave(profileDir string) (*exec.Cmd, <-chan string, error) {
 		defer close(lines)
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			lines <- sc.Text()
+			// Non-blocking: phase 1 never reads this channel, and a
+			// full buffer must not stall Brave's stderr pipe. The
+			// DevTools line (phase 2) arrives within the first lines.
+			select {
+			case lines <- sc.Text():
+			default:
+			}
 		}
 	}()
 	return brave, lines, nil
@@ -377,7 +620,7 @@ func waitForDevToolsWS(lines <-chan string, profileDir string) (string, error) {
 		case line, ok := <-lines:
 			if !ok {
 				// Browser exited: one last port-file check, then fail.
-				if ws, err := wsFromPortFile(portFile); err == nil {
+				if ws, err := wsFromPortFile(portFile); err == nil && probeDevTools(ws) == nil {
 					return ws, nil
 				}
 				return "", fmt.Errorf("brave exited before publishing a DevTools endpoint; recent output: %s",
@@ -389,7 +632,11 @@ func waitForDevToolsWS(lines <-chan string, profileDir string) (string, error) {
 			}
 		case <-ticker.C:
 			if ws, err := wsFromPortFile(portFile); err == nil {
-				return ws, nil
+				// A previous run may have left a stale port file
+				// behind; only trust it if the endpoint answers.
+				if probeDevTools(ws) == nil {
+					return ws, nil
+				}
 			}
 		case <-deadline:
 			return "", fmt.Errorf("no DevTools endpoint after %s; recent output: %s",
@@ -407,13 +654,13 @@ func wsFromPortFile(path string) (string, error) {
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	if len(lines) < 2 {
-		return "", fmt.Errorf("malformed DevToolsActivePort")
+		return "", errors.New("malformed DevToolsActivePort")
 	}
 	return fmt.Sprintf("ws://127.0.0.1:%s%s", strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1])), nil
 }
 
 // portFromWSURL extracts the debug port from a ws://127.0.0.1:<port>/...
-// URL so HTTP endpoints (/json/version, /json/list) can be queried.
+// URL so HTTP discovery endpoints can be queried.
 func portFromWSURL(ws string) (string, error) {
 	u, err := url.Parse(ws)
 	if err != nil {
@@ -424,6 +671,23 @@ func portFromWSURL(ws string) (string, error) {
 		return "", fmt.Errorf("DevTools URL has no port: %s", ws)
 	}
 	return port, nil
+}
+
+// probeDevTools checks that a DevTools websocket URL's HTTP discovery
+// endpoint actually answers, so a stale DevToolsActivePort file left by an
+// earlier run cannot be mistaken for a live browser.
+func probeDevTools(ws string) error {
+	port, err := portFromWSURL(ws)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(devToolsHTTP(port) + "/json/version")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // fetchBrowserWSURL asks the browser for its own websocket URL via
@@ -443,9 +707,9 @@ func fetchBrowserWSURL(port string) (string, error) {
 
 // pageTarget mirrors the fields we need from GET /json/list entries.
 type pageTarget struct {
-	ID  string `json:"id"`
+	ID   string `json:"id"`
 	Type string `json:"type"`
-	URL string `json:"url"`
+	URL  string `json:"url"`
 }
 
 // fetchPageTargets lists browser targets over HTTP discovery (no CDP needed).
@@ -457,8 +721,8 @@ func fetchPageTargets(port string) ([]pageTarget, error) {
 	return targets, nil
 }
 
-// pickPageTarget prefers the Google login tab, then any music.youtube.com
-// tab, then any page — the tab the human is expected to sign in on.
+// pickPageTarget prefers the launched page (Google login or music), then any
+// page — the tab a chromedp session should attach to.
 func pickPageTarget(port string) (pageTarget, error) {
 	targets, err := fetchPageTargets(port)
 	if err != nil {
@@ -470,17 +734,11 @@ func pickPageTarget(port string) (pageTarget, error) {
 		if t.Type != "page" {
 			continue
 		}
-		if strings.HasPrefix(t.URL, "https://accounts.google.com/") {
+		if strings.HasPrefix(t.URL, "https://accounts.google.com/") || strings.HasPrefix(t.URL, musicURL) {
 			return *t, nil
 		}
 		if firstPage == nil {
 			firstPage = t
-		}
-	}
-	for i := range targets {
-		t := &targets[i]
-		if t.Type == "page" && strings.HasPrefix(t.URL, musicURLPrefix) {
-			return *t, nil
 		}
 	}
 	if firstPage != nil {
@@ -489,11 +747,268 @@ func pickPageTarget(port string) (pageTarget, error) {
 	return pageTarget{}, errors.New("no page targets found")
 }
 
+// closeBrowser terminates Brave gracefully: SIGTERM to the process group,
+// up to braveGracePeriod, then SIGKILL — so the profile is released for
+// phase 2. Falls back to the profile's singleton-lock owner when the
+// spawned process already exited (URL forwarded to an existing instance).
+func closeBrowser(profileDir string, cmd *exec.Cmd) {
+	if processAlive(cmd) {
+		stopBrave(cmd)
+		return
+	}
+	if pid, ok := lockPID(profileDir); ok && pidAlive(pid) {
+		logf("[cleanup] spawned process exited earlier; stopping browser pid %d", pid)
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		deadline := time.Now().Add(braveGracePeriod)
+		for time.Now().Before(deadline) && pidAlive(pid) {
+			time.Sleep(unlockPoll)
+		}
+		if pidAlive(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			time.Sleep(unlockPoll)
+		}
+	}
+}
+
+// stopBrave terminates Brave's whole process group (SIGTERM, then SIGKILL
+// after a grace period) so no orphaned children keep the debug port open.
+func stopBrave(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pgid, pgerr := syscall.Getpgid(cmd.Process.Pid)
+	signalGroup := func(sig syscall.Signal) error {
+		if pgerr == nil {
+			return syscall.Kill(-pgid, sig)
+		}
+		return cmd.Process.Signal(sig)
+	}
+	_ = signalGroup(syscall.SIGTERM)
+
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		logf("[cleanup] brave stopped")
+	case <-time.After(braveGracePeriod):
+		_ = signalGroup(syscall.SIGKILL)
+		<-done
+		logf("[cleanup] brave force-killed after grace period")
+	}
+}
+
+// processAlive reports whether the spawned process is still running, using
+// the zombie-aware probe (a closed window leaves an unreaped child behind).
+func processAlive(cmd *exec.Cmd) bool {
+	if cmd == nil || cmd.Process == nil {
+		return false
+	}
+	return pidAlive(cmd.Process.Pid)
+}
+
+// browserAlive reports whether a Brave instance is still using the profile:
+// either the process we spawned, or the owner of the profile singleton lock.
+func browserAlive(profileDir string, cmd *exec.Cmd) bool {
+	if processAlive(cmd) {
+		return true
+	}
+	pid, ok := lockPID(profileDir)
+	return ok && pidAlive(pid)
+}
+
+// lockPID parses Chromium's SingletonLock symlink (<hostname>-<pid>).
+func lockPID(profileDir string) (int, bool) {
+	target, err := os.Readlink(filepath.Join(profileDir, "SingletonLock"))
+	if err != nil {
+		return 0, false
+	}
+	i := strings.LastIndex(target, "-")
+	if i < 0 {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(target[i+1:])
+	if err != nil {
+		return 0, false
+	}
+	return pid, true
+}
+
+// pidAlive reports whether a pid exists AND is not a zombie. A closed-but-
+// unreaped child must count as dead, otherwise phase 1 would never notice the
+// user closing the Brave window (EPERM counts as alive: exists, not ours).
+func pidAlive(pid int) bool {
+	// /proc/<pid>/stat looks like "pid (comm) state ppid ..."; comm may
+	// itself contain spaces and parentheses, so parse after the last ')'.
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		s := string(b)
+		i := strings.LastIndex(s, ")")
+		if i < 0 || i+2 >= len(s) {
+			return true
+		}
+		switch s[i+2] {
+		case 'Z', 'X': // zombie / dead
+			return false
+		}
+		return true
+	}
+	// No /proc entry (reaped, or non-Linux): fall back to signal 0.
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// waitProfileUnlocked waits for Chromium to release the profile singleton
+// lock so phase 2 can relaunch the same profile.
+func waitProfileUnlocked(profileDir string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pid, ok := lockPID(profileDir)
+		if !ok || !pidAlive(pid) {
+			return nil
+		}
+		time.Sleep(unlockPoll)
+	}
+	return fmt.Errorf("profile still locked after %s", timeout)
+}
+
+// ---------------------------------------------------------------------------
+// Warm mode: reuse the user's existing signed-in default profile.
+// ---------------------------------------------------------------------------
+
+// prepareWarmProfile copies the user's default Brave profile (already
+// signed in) into profileDir so phase 2 can run without any sign-in.
+// Refuses to copy while Brave is running — a live profile would both race
+// the copy and stay locked for phase 2.
+func prepareWarmProfile(profileDir string) error {
+	src := defaultBraveProfile()
+	st, err := os.Stat(src)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("default Brave profile not found at %s", src)
+	}
+	if pid := runningBravePID(src); pid != 0 {
+		return fmt.Errorf("Brave is running (pid %d) using %s — close Brave first, then rerun with --warm", pid, src)
+	}
+	logf("[warm] copying %s -> %s (caches and singleton locks excluded)", src, profileDir)
+	start := time.Now()
+	files, err := copyProfile(src, profileDir)
+	if err != nil {
+		return fmt.Errorf("copy profile: %w", err)
+	}
+	logf("[warm] copied %d files in %s", files, time.Since(start).Round(time.Second))
+	return nil
+}
+
+// defaultBraveProfile is the stock Linux install location of the user's
+// Brave profile.
+func defaultBraveProfile() string {
+	return filepath.Join(os.Getenv("HOME"), ".config", "BraveSoftware", "Brave-Browser")
+}
+
+// runningBravePID finds a live Brave instance using profileDir: primarily
+// via Chromium's SingletonLock symlink, with a /proc cmdline scan as
+// fallback (covers instances started with an explicit --user-data-dir but a
+// missing lock). Returns 0 when no instance is running.
+func runningBravePID(profileDir string) int {
+	if pid, ok := lockPID(profileDir); ok && pidAlive(pid) {
+		return pid
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	self := strconv.Itoa(os.Getpid())
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == self || e.Name()[0] < '0' || e.Name()[0] > '9' {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil || !bytes.Contains(b, []byte(profileDir)) {
+			continue
+		}
+		if pid, err := strconv.Atoi(e.Name()); err == nil {
+			return pid
+		}
+	}
+	return 0
+}
+
+// copyProfile recursively copies src into dst, skipping warmExcludedDirs
+// (caches would dwarf the copy and hold no session state) and
+// warmExcludedFiles/symlinks (singleton locks must not survive into the new
+// profile). Returns the number of files copied.
+func copyProfile(src, dst string) (int, error) {
+	files := 0
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		base := d.Name()
+		if d.IsDir() {
+			if warmExcludedDirs[base] {
+				return fs.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(dst, rel), 0o700)
+		}
+		if warmExcludedFiles[base] {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil // stale links point at the old instance
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(filepath.Join(dst, rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+		files++
+		if files%progressEvery == 0 {
+			logf("[warm] ... %d files copied", files)
+		}
+		return nil
+	})
+	return files, err
+}
+
+// ---------------------------------------------------------------------------
+// CDP cookie capture and verification.
+// ---------------------------------------------------------------------------
+
 // fetchCookies reads the decrypted cookie store over CDP. Storage.getCookies
-// is the current browser-wide command (successor of Network.getAllCookies);
-// Network.getCookies with an explicit URL list is the page-target fallback.
-// We use CDP rather than the Cookies SQLite file because Chromium encrypts
-// values at rest (os_crypt / Brave keyring) — see REPORT.md.
+// is the current browser-wide command (Network.getAllCookies was removed
+// from the protocol); Network.getCookies with an explicit URL list is the
+// page-target fallback. CDP is mandatory: values are encrypted at rest
+// (os_crypt / Brave keyring) — see REPORT.md.
 func fetchCookies(ctx context.Context) ([]*network.Cookie, string, error) {
 	res, err := chromedp.Call(ctx, storage.GetCookies, storage.GetCookiesParams{})
 	if err == nil {
@@ -507,21 +1022,26 @@ func fetchCookies(ctx context.Context) ([]*network.Cookie, string, error) {
 	return nil, "", fmt.Errorf("Storage.getCookies: %v; Network.getCookies: %w", storageErr, err)
 }
 
-// hasCookie reports presence of a cookie by name — boolean only, values stay
-// in memory.
+// filterCookies keeps cookies scoped to any of the given domain suffixes
+// (google.com / youtube.com in phase 2).
+func filterCookies(cookies []*network.Cookie, domains ...string) []*network.Cookie {
+	var out []*network.Cookie
+	for _, c := range cookies {
+		for _, d := range domains {
+			if domainMatches(c.Domain, d) {
+				out = append(out, c)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// hasCookie reports presence of a cookie by name — boolean only, values
+// stay in memory.
 func hasCookie(cookies []*network.Cookie, name string) bool {
 	for _, c := range cookies {
 		if c.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-// hasAnyCookie reports whether any of the named cookies is present.
-func hasAnyCookie(cookies []*network.Cookie, names ...string) bool {
-	for _, n := range names {
-		if hasCookie(cookies, n) {
 			return true
 		}
 	}
@@ -542,8 +1062,8 @@ func cookieNames(cookies []*network.Cookie) []string {
 	return names
 }
 
-// youtubeCookieHeader builds the Cookie request header from cookies scoped to
-// youtube.com. The result is used in-memory only and never logged.
+// youtubeCookieHeader builds the Cookie request header from cookies scoped
+// to youtube.com. Used in-memory only, never logged.
 func youtubeCookieHeader(cookies []*network.Cookie) string {
 	var b strings.Builder
 	for _, c := range cookies {
@@ -639,7 +1159,7 @@ func verifyInnerTubeSearch(ctx context.Context, cookieHeader, authz string) (int
 	req.Header.Set("Cookie", cookieHeader)
 	req.Header.Set("Authorization", authz)
 	req.Header.Set("Origin", "https://music.youtube.com")
-	req.Header.Set("Referer", musicURLPrefix)
+	req.Header.Set("Referer", musicURL)
 	req.Header.Set("X-Goog-AuthUser", "0")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
@@ -663,38 +1183,11 @@ func verifyInnerTubeSearch(ctx context.Context, cookieHeader, authz string) (int
 	return resp.StatusCode, resp.StatusCode == http.StatusOK && hasContents && !hasError, nil
 }
 
-// stopBrave terminates Brave's whole process group (SIGTERM, then SIGKILL
-// after a grace period) so no orphaned children keep the debug port open.
-func stopBrave(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	pgid, pgerr := syscall.Getpgid(cmd.Process.Pid)
-	signalGroup := func(sig syscall.Signal) error {
-		if pgerr == nil {
-			return syscall.Kill(-pgid, sig)
-		}
-		return cmd.Process.Signal(sig)
-	}
-	_ = signalGroup(syscall.SIGTERM)
+// ---------------------------------------------------------------------------
+// Small utilities.
+// ---------------------------------------------------------------------------
 
-	done := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		logf("[cleanup] brave stopped")
-	case <-time.After(braveGracePeriod):
-		_ = signalGroup(syscall.SIGKILL)
-		<-done
-		logf("[cleanup] brave force-killed after grace period")
-	}
-}
-
-// httpGetJSON fetches a discovery endpoint and decodes it. http.Client's
-// default redirect handling is fine for /json/* — no cookies involved.
+// httpGetJSON fetches a CDP discovery endpoint and decodes it.
 func httpGetJSON(url string, v any) error {
 	client := &http.Client{Timeout: httpTimeout}
 	resp, err := client.Get(url)
@@ -711,41 +1204,6 @@ func httpGetJSON(url string, v any) error {
 // devToolsHTTP maps a CDP port to its HTTP discovery base URL.
 func devToolsHTTP(port string) string {
 	return "http://127.0.0.1:" + port
-}
-
-// pageSummary picks the most informative page URL to show in poll logs
-// (music page > login page > first page).
-func pageSummary(pages []pageTarget) string {
-	var first string
-	for _, p := range pages {
-		if p.Type != "page" {
-			continue
-		}
-		if first == "" {
-			first = p.URL
-		}
-		if strings.HasPrefix(p.URL, musicURLPrefix) {
-			return truncate(p.URL, 90)
-		}
-		if strings.HasPrefix(p.URL, "https://accounts.google.com/") {
-			first = p.URL
-		}
-	}
-	if first == "" {
-		return "(no page targets)"
-	}
-	return truncate(first, 90)
-}
-
-// anyPageHasPrefix reports whether any page target sits at the given URL
-// prefix — used to detect the post-login redirect to music.youtube.com.
-func anyPageHasPrefix(pages []pageTarget, prefix string) bool {
-	for _, p := range pages {
-		if p.Type == "page" && strings.HasPrefix(p.URL, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // logf prints a timestamped status line. Only names/booleans/statuses are

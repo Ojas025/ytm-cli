@@ -1,6 +1,9 @@
 bin/
 *.exe
-ytm-cli
+/ytm-cli
+# spike binaries (reports/sources are committed, binaries are not)
+/spike/cdplogin/cdplogin
+/spike/mpv/ytm-spike
 # spike artifacts (reports are committed; binaries/caches are not)
 spike/**/ytm-spike
 spike/**/*.sock

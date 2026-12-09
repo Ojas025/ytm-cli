@@ -13,7 +13,7 @@ import (
 var (
 	// ErrNotAuthenticated means the request went through without a usable
 	// SAPISID, so YouTube answered as if nobody was logged in.
-	ErrNotAuthenticated = errors.New("not authenticated: no SAPISID cookie (run `ytmogo auth import`)")
+	ErrNotAuthenticated = errors.New("not authenticated: no SAPISID cookie (run `ytm-cli auth login --import`)")
 	ErrNotFound         = errors.New("not found")
 	// ErrInvalidInput marks an argument the user could fix, which the CLI maps
 	// to the usage exit code rather than a generic failure.

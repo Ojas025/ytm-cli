@@ -16,6 +16,11 @@ type Track struct {
 	Artist    string  `json:"artist,omitempty"`
 	Album     string  `json:"album,omitempty"`
 	DurationS float64 `json:"duration_s"` // 0 = unknown
+	// URL is the playable address handed to the backend (mpv stream/page URL).
+	// When empty the backend derives one from VideoID — added by Track C so
+	// the caller can pass a pre-resolved stream URL without changing the
+	// Player interface.
+	URL string `json:"url,omitempty"`
 }
 
 // State is the coarse playback state shown in the UI.

@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -110,6 +111,14 @@ func itemFromResponsiveList(r map[string]any) (Item, bool) {
 
 	details := parseSubtitleRuns(concatRuns(flexRuns(r, 1), flexRuns(r, 2)))
 	applyDetails(&item, details)
+	// YouTube prints the artist as plain text — no browse endpoint — whenever
+	// it cannot link the channel, which is common on user uploads. Only linked
+	// runs are classified above, so recover the name from the leading run.
+	if len(item.Artists) == 0 {
+		if artist := leadingPlainTextRun(flexRuns(r, 1)); artist != "" {
+			item.Artists = []string{artist}
+		}
+	}
 
 	item.Explicit = hasExplicitBadge(r)
 	item.LikeStatus = navString(r, "menu", "menuRenderer", "topLevelButtons", 0, "likeButtonRenderer", "likeStatus")
@@ -347,6 +356,53 @@ func flexRun(r map[string]any, column, index int) any {
 
 func flexText(r map[string]any, column int) string {
 	return runsText(r, "flexColumns", column, "musicResponsiveListItemFlexColumnRenderer", "text", "runs")
+}
+
+// subtitleTypeLabels are the words a subtitle can start with when it labels the
+// item's kind ("Album • Artist • 2020") instead of naming a person; mistaking
+// one for an artist would put types in the artist column.
+var subtitleTypeLabels = map[string]bool{
+	"album": true, "single": true, "ep": true, "song": true, "video": true,
+	"playlist": true, "podcast": true, "episode": true, "artist": true,
+	"channel": true, "mix": true, "radio": true, "live": true, "remix": true,
+}
+
+// leadingPlainTextRun returns the first subtitle run when it is an unlinked
+// piece of text — the shape YouTube uses for an artist it has no channel for.
+// Durations, years, bare numbers, statistics and type labels are rejected so
+// only a name gets through.
+func leadingPlainTextRun(runs []any) string {
+	if len(runs) == 0 {
+		return ""
+	}
+	first := runs[0]
+	if nav(first, "navigationEndpoint") != nil {
+		return ""
+	}
+	text := strings.TrimSpace(navString(first, "text"))
+	if text == "" || text == "•" || text == "·" {
+		return ""
+	}
+	if durationPattern.MatchString(text) || yearPattern.MatchString(text) {
+		return ""
+	}
+	if strings.IndexFunc(text, unicode.IsLetter) < 0 {
+		return ""
+	}
+	words := strings.Fields(strings.ToLower(text))
+	if countSuffixes[words[len(words)-1]] {
+		return ""
+	}
+	if subtitleTypeLabels[strings.ToLower(text)] {
+		return ""
+	}
+	return text
+}
+
+// countSuffixes end a statistic ("4.4M plays") rather than naming a person.
+var countSuffixes = map[string]bool{
+	"plays": true, "views": true, "subscribers": true, "likes": true,
+	"songs": true, "videos": true, "tracks": true, "episodes": true,
 }
 
 func concatRuns(lists ...[]any) []any {

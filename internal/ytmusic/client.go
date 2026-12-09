@@ -26,10 +26,11 @@ const (
 	baseAPI = domain + "/youtubei/v1/"
 	// userAgent has to look like a desktop browser: InnerTube answers a bare
 	// Go user agent with a stripped-down response.
-	userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+	userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 	// fallbackClientVersion is used when the live version cannot be read from
-	// the web player. YouTube accepts a slightly stale version.
-	fallbackClientVersion = "1.20240918.01.00"
+	// the web player. YouTube accepts a slightly stale version — keep it
+	// roughly current (last verified scrape: 1.20261206.14.00).
+	fallbackClientVersion = "1.20261206.14.00"
 	cacheTTL              = 24 * time.Hour
 )
 
@@ -37,6 +38,11 @@ type Options struct {
 	Source     cookies.Source
 	HTTPClient *http.Client
 	BaseURL    string
+	// Anonymous drops the SAPISID requirement so read-only calls (search,
+	// public playlists) work with no account at all — the weekly canary and
+	// `ytm-cli search` before login both need this. Signed-in behaviour is
+	// unchanged: any cookie the source returns is still sent and signed.
+	Anonymous bool
 	// Location is the InnerTube `gl` (two-letter country code); Language is `hl`.
 	Location  string
 	Language  string
@@ -52,6 +58,7 @@ type Client struct {
 	language  string
 	cachePath string
 	debug     bool
+	anonymous bool
 	errWriter io.Writer
 	http      *http.Client
 	source    cookies.Source
@@ -91,6 +98,7 @@ func NewClient(opts Options) (*Client, error) {
 		language:  strings.TrimSpace(opts.Language),
 		cachePath: opts.CachePath,
 		debug:     opts.Debug,
+		anonymous: opts.Anonymous,
 		errWriter: errWriter,
 		http:      httpClient,
 		source:    opts.Source,
@@ -245,7 +253,9 @@ func (c *Client) ensureSession(ctx context.Context) error {
 	c.cookieHeader = cookieHeader(jar)
 	c.cookieValues = cookieValues(jar)
 	c.sapisid = pickSAPISID(jar)
-	if c.sapisid == "" {
+	// An anonymous client has nothing to sign with; only the default
+	// (authenticated) mode treats that as a missing login.
+	if c.sapisid == "" && !c.anonymous {
 		return ErrNotAuthenticated
 	}
 	c.clientVersion, c.visitorID = c.resolveClientConfig(ctx)
@@ -318,7 +328,12 @@ func (c *Client) resolveClientConfig(ctx context.Context) (string, string) {
 	if version == "" {
 		version = fallbackClientVersion
 	}
-	c.writeCache(sessionCache{ClientVersion: version, VisitorID: visitor, FetchedAt: time.Now()})
+	// A cache miss only costs one extra request next run, but silently losing
+	// the write would hide a real problem (disk full, bad permissions), so the
+	// failure is surfaced on the injectable errWriter instead of dropped.
+	if err := c.writeCache(sessionCache{ClientVersion: version, VisitorID: visitor, FetchedAt: time.Now()}); err != nil {
+		c.warnf("client config cache write failed: %v", err)
+	}
 	return version, visitor
 }
 
@@ -337,6 +352,12 @@ func (c *Client) fetchClientConfig(ctx context.Context) (string, string) {
 		return "", ""
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// A non-2xx page (a captcha, a maintenance notice) must not be scraped:
+	// its markup could contain a version string that is not the player's.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.debugf("client config fetch: unexpected status %s", resp.Status)
+		return "", ""
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", ""
@@ -372,18 +393,21 @@ func (c *Client) readCache() (sessionCache, bool) {
 	return cached, true
 }
 
-func (c *Client) writeCache(cached sessionCache) {
+// writeCache persists the resolved client config. Errors are returned rather
+// than swallowed: callers decide whether a cache miss is worth telling the
+// user about (it is — a silently failing cache refetches on every start).
+func (c *Client) writeCache(cached sessionCache) error {
 	if c.cachePath == "" {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(c.cachePath), 0o755); err != nil {
-		return
+		return err
 	}
 	data, err := json.Marshal(cached)
 	if err != nil {
-		return
+		return err
 	}
-	_ = os.WriteFile(c.cachePath, data, 0o600)
+	return os.WriteFile(c.cachePath, data, 0o600)
 }
 
 func (c *Client) debugf(format string, args ...any) {
@@ -391,4 +415,10 @@ func (c *Client) debugf(format string, args ...any) {
 		return
 	}
 	_, _ = fmt.Fprintf(c.errWriter, "ytmogo: "+format+"\n", args...)
+}
+
+// warnf reports a non-fatal problem even when debug is off, so issues like a
+// failed cache write stay visible in normal operation.
+func (c *Client) warnf(format string, args ...any) {
+	_, _ = fmt.Fprintf(c.errWriter, "ytmogo: warning: "+format+"\n", args...)
 }

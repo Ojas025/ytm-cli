@@ -250,7 +250,14 @@ separated by interfaces (`Searcher`, `Player`, `Queue`, `Vault`) that D builds a
 4. Quit-to-keep-playing wanted? (Daemon/client split moves into v1: +~1 week.)
 5. License confirmation: MIT?
 
-## 8. Non-goals for v1
+## 8. Execution log (Wave 1)
+
+- **T01 ✅** — fork committed (`2ef7ea0`): `internal/ytmusic` + `internal/cookies` from ytmogo@a355dad, import paths rewritten, sweetcookie **v0.2.0**, all upstream tests pass. Module `github.com/ojas/musicli` (rename when a remote exists).
+- **T04 ✅ (negative)** — visionOS/ANDROID_VR `/player` from this network returns `LOGIN_REQUIRED` ("Sign in to confirm you're not a bot") with **zero formats**; `platform:"VISIONOS"` is rejected outright (HTTP 400). No plain URLs to test → **unauthenticated native resolver is NOT viable from this IP**. Milestone 6 now requires either a signed-in session + PO-token story or stays dropped; mpv+yt-dlp remains the only resolution path for v1. Full report: `spike/visionos/REPORT.md`.
+- **T02 ⏳** — CDP login harness (subagent) building in `spike/cdplogin/`.
+- **T03 ✅** — mpv IPC spike green (report: `spike/mpv/REPORT.md`). Measured: `loadfile` → `file-loaded` **3.4s**, → first audible `time-pos>0` **5.1s** (within the ~5s budget, tight — prefetch in C4 matters). Protocol notes for C1: unsolicited `idle` events race ahead of command replies → mandatory `request_id` correlation in a reader loop; `property-change` omits `data` when idle; `time-pos` ~15–16 Hz with an initial `0.0` blip. Flags: `--no-video` already makes ytdl_hook pick `bestaudio/best`; `--audio-display=no` accepted on mpv 0.42.
+
+## 9. Non-goals for v1
 
 Lyrics · downloads · Last.fm/Discord/ListenBrainz · Spotify import · listen-together · podcasts ·
 uploads · album art/images · themes beyond light/dark · daemon/client split · native audio decoding.

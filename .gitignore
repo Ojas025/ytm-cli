@@ -1,0 +1,7 @@
+bin/
+*.exe
+ytm-cli
+# spike artifacts (reports are committed; binaries/caches are not)
+spike/**/ytm-spike
+spike/**/*.sock
+spike/**/profile/

@@ -106,6 +106,11 @@ type Deps struct {
 	// between backend events with it, and tests inject a fixed time so
 	// snapshots are deterministic.
 	Now func() time.Time
+	// Notices carries out-of-band messages from background services (the
+	// rotation loop's session-expiry signal) into the status line as toasts.
+	// nil disables the subscription; the producer buffers and never blocks
+	// on it, so a slow TUI cannot stall auth maintenance.
+	Notices <-chan string
 }
 
 // Options carries global CLI flags into the TUI. The field names are part of

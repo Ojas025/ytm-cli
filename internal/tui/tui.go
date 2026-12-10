@@ -11,19 +11,26 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// Run launches the TUI and blocks until the user quits. It currently builds
-// the root model around mock backends so the whole surface is interactive
-// before Tracks A/B/C land; integration swaps Deps, not this package.
-func Run(opts Options) error {
+// Run launches the TUI and blocks until the user quits. nil deps falls
+// back to the mock backends so the surface stays interactive in demos and
+// tests; cmd/ytm-cli passes the real wiring from internal/app together
+// with its cleanup, which runs after the program exits (mpv shutdown,
+// rotation stop, cookie-jar removal).
+func Run(opts Options, deps *Deps, cleanup func()) error {
 	// main.go already folds NO_COLOR into Options; check it here too so any
 	// direct caller (tests, future subcommands) gets the same behaviour.
 	if os.Getenv("NO_COLOR") != "" {
 		opts.NoColor = true
 	}
-	deps, cleanup := NewMockDeps()
-	defer cleanup()
+	if deps == nil {
+		mocked, mockCleanup := NewMockDeps()
+		deps, cleanup = &mocked, mockCleanup
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
 
-	program := tea.NewProgram(newModel(deps, opts), tea.WithAltScreen())
+	program := tea.NewProgram(newModel(*deps, opts), tea.WithAltScreen())
 	_, err := program.Run()
 	return err
 }

@@ -229,6 +229,21 @@ func (q *Queue) Prev() (player.Track, bool) {
 	return q.items[q.playhead].track, true
 }
 
+// SetCurrent moves the playhead to absolute index i as pure state: no
+// history is recorded and nothing is loaded. It backs SetContext/PlayAt in
+// the TUI's queue adapter, where playback is always driven explicitly
+// through Loader afterwards — the same "queue methods are pure" rule that
+// Next/Prev follow for manual skips. -1 clears the playhead.
+func (q *Queue) SetCurrent(i int) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if i < -1 || i >= len(q.items) {
+		return ErrIndexOutOfRange
+	}
+	q.playhead = i
+	return nil
+}
+
 // SetShuffle toggles shuffle. On: the current track is pinned first and
 // everything else is randomly permuted (a fresh permutation each time).
 // Off: the original insertion order is restored and the playhead follows

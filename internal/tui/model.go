@@ -188,10 +188,10 @@ func newModel(deps Deps, opts Options) *Model {
 	return m
 }
 
-// Init starts the event subscription and the two initial loads; everything
-// that touches the network or a backend runs as a tea.Cmd.
+// Init starts the event/notice subscriptions and the two initial loads;
+// everything that touches the network or a backend runs as a tea.Cmd.
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(m.waitForEvent(), m.loadPlaylists(), m.loadLibrarySongs())
+	return tea.Batch(m.waitForEvent(), m.waitNotice(), m.loadPlaylists(), m.loadLibrarySongs())
 }
 
 // --- messages --------------------------------------------------------------
@@ -199,6 +199,7 @@ func (m *Model) Init() tea.Cmd {
 type (
 	playbackEventMsg  struct{ ev player.Event }
 	playbackClosedMsg struct{}
+	noticeMsg         struct{ text string }
 	statusExpireMsg   struct{ seq int }
 	playlistsLoadedMsg struct {
 		items []ytmusic.Item
@@ -246,6 +247,24 @@ func (m *Model) waitForEvent() tea.Cmd {
 	}
 }
 
+// waitNotice is the twin subscription for background-service messages: it
+// blocks on the notices channel and Update re-arms it, so the rotation
+// loop's expiry signal reaches the status line without the TUI ever
+// polling auth (and without auth code touching Bubble Tea).
+func (m *Model) waitNotice() tea.Cmd {
+	if m.deps.Notices == nil {
+		return nil
+	}
+	ch := m.deps.Notices
+	return func() tea.Msg {
+		text, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return noticeMsg{text: text}
+	}
+}
+
 // Update is the single state transition point. No method it calls performs I/O:
 // side effects are always wrapped in a returned tea.Cmd.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -266,6 +285,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case playbackClosedMsg:
 		cmds = append(cmds, m.toast("playback event stream closed"))
+
+	case noticeMsg:
+		if msg.text != "" {
+			cmds = append(cmds, m.toast(msg.text))
+		}
+		cmds = append(cmds, m.waitNotice())
 
 	case statusExpireMsg:
 		if msg.seq == m.statusSeq {
@@ -1131,3 +1156,8 @@ func itemToTrack(it ytmusic.Item) player.Track {
 		DurationS: float64(it.DurationSec),
 	}
 }
+
+// ItemToTrack exports the panel's Item→Track mapping for internal/app: the
+// conductor's radio fetch must produce byte-identical tracks to what the
+// Songs panel shows, so there is exactly one conversion in the codebase.
+func ItemToTrack(it ytmusic.Item) player.Track { return itemToTrack(it) }

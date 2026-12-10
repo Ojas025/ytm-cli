@@ -21,8 +21,8 @@ type SourceKind string
 
 const (
 	// SourceCDP is the primary path: a dedicated browser window captured
-	// over the Chrome DevTools Protocol. Its harness lives in
-	// spike/cdplogin and is not integrated yet (see loginCDP).
+	// over the Chrome DevTools Protocol; the two-phase implementation
+	// lives in login_cdp.go (ported from spike/cdplogin).
 	SourceCDP SourceKind = "cdp"
 	// SourceImport reads the cookies out of an installed browser's store
 	// via sweetcookie.
@@ -47,9 +47,6 @@ const (
 )
 
 var (
-	// ErrNotImplemented marks a source whose implementation has not landed
-	// yet; callers print the pointer message instead of a stack trace.
-	ErrNotImplemented = errors.New("not implemented")
 	// ErrVerifyFailed wraps every failure of the authenticated identity
 	// call, so callers can distinguish "cookies rejected" from "storage
 	// broken" with errors.Is while still seeing the cause.
@@ -78,6 +75,7 @@ var acceptedBrowsers = []string{
 type LoginOptions struct {
 	Source SourceKind
 	// Browser and Profile configure SourceImport (--import, --profile).
+	// Browser also selects the CDP browser for SourceCDP (--browser).
 	Browser string
 	Profile string
 	// Path configures SourceFile (--cookies-file).
@@ -86,6 +84,22 @@ type LoginOptions struct {
 	Stdin io.Reader
 	// Domain overrides the import scope; empty means youtube.com.
 	Domain string
+
+	// ProfileDir (--profile-dir) reuses an existing profile directory
+	// for SourceCDP instead of creating a disposable temp one; such a
+	// profile is the caller's and is never deleted by CleanupProfile.
+	ProfileDir string
+	// KeepProfile (--keep-profile) keeps even a temp profile this login
+	// created itself; otherwise it is removed after the vault save
+	// (plan §1 finding 1: lingering session copies get flagged).
+	KeepProfile bool
+	// Warm (--warm) skips phase 1 by copying the browser's default
+	// signed-in profile instead of asking for a sign-in.
+	Warm bool
+	// ProfileDirOut, when non-nil, receives the profile directory the
+	// CDP login actually used (created temp or ProfileDir), so the
+	// caller can run CleanupProfile after SaveSession succeeded.
+	ProfileDirOut *string
 }
 
 // Login runs the full "cookie jar → verify → caller vaults" pipeline:
@@ -114,7 +128,7 @@ func Login(ctx context.Context, opts LoginOptions) (string, []byte, error) {
 func cookiesFrom(ctx context.Context, opts LoginOptions) ([]*http.Cookie, error) {
 	switch opts.Source {
 	case SourceCDP, "":
-		return nil, loginCDP(ctx, opts)
+		return loginCDP(ctx, opts)
 	case SourceImport:
 		browser, err := normalizeBrowser(opts.Browser)
 		if err != nil {
@@ -133,16 +147,6 @@ func cookiesFrom(ctx context.Context, opts LoginOptions) ([]*http.Cookie, error)
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnknownSource, opts.Source)
 	}
-}
-
-// loginCDP is the primary sign-in path — launch a dedicated Chromium
-// window, capture cookies over CDP once SAPISID appears, delete the
-// profile — but the capture harness is being built and validated in
-// spike/cdplogin by a parallel track. It is deliberately NOT implemented
-// here: integration lands once that spike is proven against a 2FA
-// account. Until then the stub fails with a pointer message.
-func loginCDP(_ context.Context, _ LoginOptions) error {
-	return fmt.Errorf("%w: browser sign-in (see spike/cdplogin)", ErrNotImplemented)
 }
 
 // normalizeBrowser maps user input to the sweetcookie browser identifier.
@@ -354,6 +358,11 @@ func Verify(ctx context.Context, jar []*http.Cookie) (string, error) {
 	client, err := ytmusic.NewClient(ytmusic.Options{
 		Source:  jarSource(jar),
 		Timeout: verifyTimeout,
+		// YTMOGO_DUMP is the escape hatch for "why did verify fail": with
+		// it set, the raw account_menu body and the loggedOut flag land on
+		// stderr — cookie values are never part of that output.
+		Debug:     os.Getenv("YTMOGO_DUMP") != "",
+		ErrWriter: os.Stderr,
 	})
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrVerifyFailed, err)

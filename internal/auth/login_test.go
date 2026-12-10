@@ -133,13 +133,14 @@ func TestNormalizeBrowser(t *testing.T) {
 	}
 }
 
-func TestCookiesFromCDPStub(t *testing.T) {
-	_, err := cookiesFrom(context.Background(), LoginOptions{Source: SourceCDP})
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Fatalf("CDP source = %v, want ErrNotImplemented", err)
-	}
-	if !strings.Contains(err.Error(), "spike/cdplogin") {
-		t.Errorf("CDP stub error %q should point at spike/cdplogin", err)
+func TestCookiesFromCDPRejectsUnknownBrowser(t *testing.T) {
+	// The CDP source is implemented (login_cdp.go); an unknown --browser
+	// name must fail fast with the typed error instead of launching
+	// anything — CI has no browser, so error paths are all unit tests
+	// can safely touch.
+	_, err := cookiesFrom(context.Background(), LoginOptions{Source: SourceCDP, Browser: "netscape"})
+	if !errors.Is(err, ErrUnknownBrowser) {
+		t.Fatalf("CDP source = %v, want ErrUnknownBrowser", err)
 	}
 }
 

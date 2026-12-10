@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -37,13 +38,19 @@ func newAuthCmd() *cobra.Command {
 
 // newAuthLoginCmd returns `auth login` with its mutually exclusive source
 // flags: --import/--profile, --paste, --cookies-file. With no source flag
-// the primary CDP path is announced (not yet integrated).
+// it runs the seamless two-phase CDP sign-in (dedicated window → cookie
+// watch → CDP capture → verify → vault), tuned by --browser,
+// --profile-dir, --keep-profile, and --warm.
 func newAuthLoginCmd() *cobra.Command {
 	var (
 		importBrowser string
 		profile       string
 		paste         bool
 		cookiesFile   string
+		cdpBrowser    string
+		profileDir    string
+		keepProfile   bool
+		warm          bool
 	)
 	cmd := &cobra.Command{
 		Use:   "login",
@@ -62,7 +69,21 @@ func newAuthLoginCmd() *cobra.Command {
 			if profile != "" && !c.Flags().Changed("import") {
 				return errors.New("--profile only applies to --import")
 			}
+			// The CDP tuning flags only make sense for the default (no
+			// source flag) path; combining them with a source flag is
+			// almost always a mistake.
+			if sources > 0 {
+				for _, name := range []string{"browser", "profile-dir", "keep-profile", "warm"} {
+					if c.Flags().Changed(name) {
+						return fmt.Errorf("--%s only applies to browser sign-in (no source flag)", name)
+					}
+				}
+			}
 
+			// usedProfile is filled by the CDP login with the profile
+			// directory it actually used (LoginOptions.ProfileDirOut),
+			// so cleanup can run after the vault save below.
+			var usedProfile string
 			opts := auth.LoginOptions{
 				Browser: importBrowser,
 				Profile: profile,
@@ -77,11 +98,13 @@ func newAuthLoginCmd() *cobra.Command {
 			case c.Flags().Changed("cookies-file"):
 				opts.Source = auth.SourceFile
 			default:
-				// Primary path is the dedicated CDP window; its harness is
-				// still landing in spike/cdplogin.
-				c.Println("auth login: browser sign-in not yet implemented (see spike/cdplogin)")
-				c.Println("use a source flag instead: --import [browser] [--profile P], --paste, or --cookies-file F")
-				return nil
+				// Primary path: the dedicated two-phase CDP window.
+				opts.Source = auth.SourceCDP
+				opts.Browser = cdpBrowser
+				opts.ProfileDir = profileDir
+				opts.KeepProfile = keepProfile
+				opts.Warm = warm
+				opts.ProfileDirOut = &usedProfile
 			}
 
 			name, cookieData, err := auth.Login(ctx, opts)
@@ -97,8 +120,27 @@ func newAuthLoginCmd() *cobra.Command {
 				Account: name,
 				Cookies: string(cookieData),
 			}
+			if opts.Source == auth.SourceCDP {
+				// Record the profile dir the login used as provenance;
+				// refresh re-runs the whole flow for cdp, never this path.
+				session.Path = usedProfile
+			}
 			if err := auth.SaveSession(ctx, vault, session); err != nil {
 				return err
+			}
+			// Profile cleanup runs only AFTER a successful vault save: a
+			// failed save must not destroy the only signed-in copy
+			// (plan §1 finding 1 — delete disposable session copies).
+			if opts.Source == auth.SourceCDP && usedProfile != "" {
+				removed, cleanupErr := auth.CleanupProfile(opts, usedProfile)
+				switch {
+				case cleanupErr != nil:
+					c.Printf("warning: %v\n", cleanupErr)
+				case removed:
+					c.Printf("profile removed: %s (disposable session copy)\n", usedProfile)
+				default:
+					c.Printf("profile kept: %s\n", usedProfile)
+				}
 			}
 			c.Printf("signed in as %s (%s, stored via %s)\n",
 				name, sourceLabel(opts), vault.Source())
@@ -110,6 +152,10 @@ func newAuthLoginCmd() *cobra.Command {
 	cmd.Flags().StringVar(&profile, "profile", "", "browser profile name for --import")
 	cmd.Flags().BoolVar(&paste, "paste", false, "read a Cookie header from stdin (name=value; name2=value2)")
 	cmd.Flags().StringVar(&cookiesFile, "cookies-file", "", "read cookies from a cookies.txt or JSON cookie file")
+	cmd.Flags().StringVar(&cdpBrowser, "browser", "brave", "browser for sign-in: brave|chrome|chromium|edge")
+	cmd.Flags().StringVar(&profileDir, "profile-dir", "", "reuse this browser profile directory for sign-in (kept after login)")
+	cmd.Flags().BoolVar(&keepProfile, "keep-profile", false, "keep the login profile after the session is saved")
+	cmd.Flags().BoolVar(&warm, "warm", false, "skip sign-in: copy your existing signed-in default browser profile (close that browser first)")
 	return cmd
 }
 
@@ -121,6 +167,11 @@ func sourceLabel(opts auth.LoginOptions) string {
 			return "import " + opts.Browser
 		}
 		return "import"
+	case auth.SourceCDP:
+		if opts.Browser != "" {
+			return "browser " + opts.Browser
+		}
+		return "browser"
 	case auth.SourcePaste:
 		return "paste"
 	case auth.SourceFile:

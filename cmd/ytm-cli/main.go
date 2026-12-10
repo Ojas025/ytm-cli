@@ -5,10 +5,15 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net"
 	"os"
+	"os/exec"
 
+	"github.com/ojas/musicli/internal/app"
 	"github.com/ojas/musicli/internal/tui"
+	"github.com/ojas/musicli/internal/ytmusic"
 	"github.com/spf13/cobra"
 )
 
@@ -41,12 +46,16 @@ commands for auth, search, library browsing and playback control.`,
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: false,
-		// No subcommand → launch the TUI.
+		// No subcommand → launch the TUI with the real wiring.
 		RunE: func(cmd *cobra.Command, args []string) error {
+			application, err := app.Build(cmd.Context())
+			if err != nil {
+				return err
+			}
 			return tui.Run(tui.Options{
 				NoColor: g.noColor || os.Getenv("NO_COLOR") != "",
 				Verbose: g.verbose,
-			})
+			}, application.Deps, application.Cleanup)
 		},
 	}
 
@@ -71,14 +80,24 @@ commands for auth, search, library browsing and playback control.`,
 
 // exitCode maps errors to stable process exit codes so scripts can rely on
 // them: 0 ok, 1 generic, 2 auth required, 3 not found, 4 network, 5 missing
-// dependency. Documented in README once E2 lands.
+// dependency. Documented in README.
 func exitCode(err error) int {
 	switch {
 	case err == nil:
 		return 0
 	case errors.Is(err, errAuthRequired):
 		return 2
+	case errors.Is(err, ytmusic.ErrNotFound):
+		return 3
+	case errors.Is(err, exec.ErrNotFound):
+		return 5
+	case errors.Is(err, context.DeadlineExceeded):
+		return 4
 	default:
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			return 4
+		}
 		return 1
 	}
 }

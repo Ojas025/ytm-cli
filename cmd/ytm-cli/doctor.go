@@ -51,11 +51,11 @@ var (
 // check is one doctor line. The remedy is the point: doctor exists so a
 // user who hits a failure knows the exact next command to run.
 type check struct {
-	Name    string `json:"name"`
-	OK      bool   `json:"ok"`
-	Warn    bool   `json:"warn,omitempty"`
-	Detail  string `json:"detail"`
-	Remedy  string `json:"remedy,omitempty"`
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Warn   bool   `json:"warn,omitempty"`
+	Detail string `json:"detail"`
+	Remedy string `json:"remedy,omitempty"`
 }
 
 // newDoctorCmd builds `doctor`: dependency, session, network and instance

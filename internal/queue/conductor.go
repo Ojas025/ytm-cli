@@ -12,6 +12,7 @@ import (
 	"context"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/ojas/musicli/internal/player"
 )
@@ -41,6 +42,12 @@ type Conductor struct {
 	nextFunc NextFunc
 	onState  func() // TUI invalidation hook; may be nil
 
+	// prefetch, when set, resolves the upcoming track in the background on
+	// every file-loaded event (C4). The result goes into the prefetcher's
+	// own cache, which MPVPlayer.Load peeks — every load path benefits from
+	// one warm entry.
+	prefetch player.Prefetcher
+
 	// Logger is optional and read after construction; nil → silent.
 	Logger *log.Logger
 
@@ -53,6 +60,13 @@ type Conductor struct {
 // invoked whenever visible state changed, so the TUI can invalidate.
 func NewConductor(p player.Player, q *Queue, next NextFunc, onState func()) *Conductor {
 	return &Conductor{player: p, queue: q, nextFunc: next, onState: onState}
+}
+
+// SetPrefetcher enables C4: background resolution of the queue's upcoming
+// track, primed on every file-loaded event. Call it before Run/Handle; nil
+// (the default) keeps the pre-C4 behaviour of resolving only at Load time.
+func (c *Conductor) SetPrefetcher(p player.Prefetcher) {
+	c.prefetch = p
 }
 
 // Run consumes the player's event stream until it closes or ctx is done.
@@ -88,6 +102,7 @@ func (c *Conductor) Handle(ctx context.Context, ev player.Event) {
 		c.loadFail = 0
 		c.lastErr = nil
 		c.mu.Unlock()
+		c.primePrefetch(ctx)
 		c.notify()
 	case player.EventPause:
 		c.notify()
@@ -95,6 +110,33 @@ func (c *Conductor) Handle(ctx context.Context, ev player.Event) {
 		// Deliberately no notify: ~15 Hz invalidations would thrash the TUI,
 		// which polls Snapshot on its own tick for the progress bar.
 	}
+}
+
+// prefetchResolveTimeout caps one background resolve so a hung backend can
+// never pin the goroutine; the resolver applies its own tighter per-call
+// timeout on top.
+const prefetchResolveTimeout = 45 * time.Second
+
+// primePrefetch resolves the queue's upcoming track while the current one
+// plays (C4), so the next track change skips yt-dlp's ~3.4s wait. The result
+// is stored by the prefetcher itself; a failure is dropped silently because
+// Load's lazy path — the pre-C4 behaviour — remains the fallback. One
+// goroutine per started track, bounded by prefetchResolveTimeout and the
+// caller's ctx.
+func (c *Conductor) primePrefetch(ctx context.Context) {
+	if c.prefetch == nil {
+		return
+	}
+	next, ok := c.queue.NextTrack()
+	if !ok || next.VideoID == "" {
+		return
+	}
+	p, track := c.prefetch, next
+	go func() {
+		cctx, cancel := context.WithTimeout(ctx, prefetchResolveTimeout)
+		defer cancel()
+		_, _ = p.Prefetch(cctx, track) // best effort: cache fill only
+	}()
 }
 
 // onEndOfFile implements auto-advance + radio continuation. Order matters:

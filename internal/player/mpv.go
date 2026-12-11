@@ -114,6 +114,9 @@ type MPVOptions struct {
 	ExtraArgs []string
 	// Logger receives IPC diagnostics; nil → silent.
 	Logger *log.Logger
+	// Prefetcher, when non-nil, supplies stream URLs ahead of time (C4): a
+	// cache hit makes Load instant, misses keep mpv's lazy ytdl resolution.
+	Prefetcher Prefetcher
 
 	// dialOnly skips spawning mpv and connects to an existing socket instead.
 	// Unexported test seam: the fake-mpv tests pre-create the listener so CI
@@ -524,6 +527,16 @@ func (p *MPVPlayer) dropPending(id int) {
 // file-loaded events (seconds later, after yt-dlp resolution) must never
 // observe the previous track.
 func (p *MPVPlayer) Load(ctx context.Context, t Track) error {
+	// C4: a prefetched URL skips yt-dlp's ~3.4s resolve entirely. A miss is
+	// not an error — the watch URL below lets ytdl_hook resolve lazily, so
+	// prefetch can only ever improve the wait, never break playback.
+	if t.URL == "" {
+		if pk, ok := p.opts.Prefetcher.(peeker); ok {
+			if r, hit := pk.Peek(t.VideoID); hit {
+				t.URL = r.URL
+			}
+		}
+	}
 	u := streamURL(t)
 	if u == "" {
 		return fmt.Errorf("mpv: track %q has neither URL nor VideoID", t.Title)

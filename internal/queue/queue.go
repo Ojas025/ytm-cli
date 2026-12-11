@@ -209,6 +209,30 @@ func (q *Queue) Next() (player.Track, bool) {
 	return q.items[q.playhead].track, true
 }
 
+// NextTrack reports the track Next() would move to, without moving the
+// playhead or recording history — the read-only twin the conductor needs to
+// prefetch the upcoming track. Semantics mirror Next exactly: first item
+// from -1, wrap under RepeatAll, and at the end (RepeatOff/RepeatOne) the
+// current track, which is what radio extends from.
+func (q *Queue) NextTrack() (player.Track, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return player.Track{}, false
+	}
+	if q.playhead < 0 {
+		return q.items[0].track, true
+	}
+	target := q.playhead + 1
+	if target >= len(q.items) {
+		if q.repeat == RepeatAll {
+			return q.items[0].track, true
+		}
+		return q.items[q.playhead].track, true
+	}
+	return q.items[target].track, true
+}
+
 // Prev steps the playhead backwards, wrapping to the end under RepeatAll
 // and returning false at the start otherwise. Symmetric with Next.
 func (q *Queue) Prev() (player.Track, bool) {

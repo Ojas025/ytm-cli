@@ -123,7 +123,18 @@ func Build(parent context.Context) (*App, error) {
 	}
 
 	// --- 3. mpv --------------------------------------------------------
-	mpv, err := player.NewMPVPlayer(player.MPVOptions{CookieJarPath: jarPath})
+	// C4 prefetch: one resolver (yt-dlp + TTL cache, jar-authenticated when
+	// signed in) shared by the player — Load peeks its cache — and the
+	// conductor below, which primes the upcoming track on every file-loaded
+	// event.
+	prefetcher := player.NewStreamResolver("", 0)
+	if jarPath != "" {
+		prefetcher.CookieFile = jarPath
+	}
+	mpv, err := player.NewMPVPlayer(player.MPVOptions{
+		CookieJarPath: jarPath,
+		Prefetcher:    prefetcher,
+	})
 	if err != nil {
 		if jarDir != "" {
 			_ = os.RemoveAll(jarDir)
@@ -152,6 +163,7 @@ func Build(parent context.Context) (*App, error) {
 		return tracks, nil
 	}
 	conductor := queue.NewConductor(mpv, q, next, nil)
+	conductor.SetPrefetcher(prefetcher)
 
 	// --- 5. event broker -----------------------------------------------
 	// One reader of mpv's single-consumer stream: advance state first

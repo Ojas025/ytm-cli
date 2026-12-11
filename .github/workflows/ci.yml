@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   schedule:
     # Weekly canary: catches YouTube API drift even with no code changes.
     - cron: "17 6 * * 1"
@@ -18,3 +19,22 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - run: go build ./cmd/ytm-cli
+
+  # F2 (PLAN §3): the weekly canary runs the live, unauthenticated
+  # search + parse + resolve suite against real YouTube Music. Schedule
+  # and manual dispatch only, so hermetic PR CI never depends on Google's
+  # availability — and a scheduled failure is the loud drift alarm.
+  canary:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install yt-dlp (resolve leg)
+        run: |
+          pipx install yt-dlp
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Live canary — search, parse, resolve
+        run: YTM_CLI_LIVE=1 go test ./internal/ytmusic ./internal/player -run 'TestLive' -v -timeout 10m

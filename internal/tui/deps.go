@@ -118,4 +118,11 @@ type Deps struct {
 type Options struct {
 	NoColor bool
 	Verbose bool
+	// Theme selects the colour scheme: "dark" (default) or "light" for
+	// terminals with a light background. Validated by config.Parse.
+	Theme string
+	// Keybinds maps action names (keymap field names, e.g. "quit") to
+	// space-separated keys, overriding the defaults. An unknown action is
+	// an error, not a no-op.
+	Keybinds map[string]string
 }

@@ -173,16 +173,21 @@ type Model struct {
 }
 
 // newModel wires a model around the supplied backends. Deps.Now is defaulted
-// so callers may leave it nil.
-func newModel(deps Deps, opts Options) *Model {
+// so callers may leave it nil. It fails when opts.Keybinds names an unknown
+// action, so a config typo surfaces as an error instead of a dead key.
+func newModel(deps Deps, opts Options) (*Model, error) {
 	if deps.Now == nil {
 		deps.Now = time.Now
 	}
+	keys, err := newKeymap().withOverrides(opts.Keybinds)
+	if err != nil {
+		return nil, err
+	}
 	m := &Model{
 		deps:        deps,
-		keys:        newKeymap(),
+		keys:        keys,
 		opts:        opts,
-		pal:         newPalette(opts.NoColor),
+		pal:         newPalette(opts.NoColor, opts.Theme),
 		width:       defaultWidth,
 		height:      defaultHeight,
 		focused:     panelSongs,
@@ -195,7 +200,7 @@ func newModel(deps Deps, opts Options) *Model {
 		m.localShuffle = qs.Shuffle()
 		m.localRepeat = qs.Repeat()
 	}
-	return m
+	return m, nil
 }
 
 // Init starts the event/notice subscriptions and the two initial loads;

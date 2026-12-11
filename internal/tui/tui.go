@@ -30,7 +30,11 @@ func Run(opts Options, deps *Deps, cleanup func()) error {
 		defer cleanup()
 	}
 
-	program := tea.NewProgram(newModel(*deps, opts), tea.WithAltScreen())
-	_, err := program.Run()
+	m, err := newModel(*deps, opts)
+	if err != nil {
+		return err
+	}
+	program := tea.NewProgram(m, tea.WithAltScreen())
+	_, err = program.Run()
 	return err
 }

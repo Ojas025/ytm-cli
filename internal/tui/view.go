@@ -35,13 +35,23 @@ const (
 
 // Colour roles. NO_COLOR swaps the whole palette for identity styles (and
 // ASCII box characters), so these only ever apply when colour is allowed.
+// The light set is darker-on-purpose: it is drawn against a light terminal
+// background, so the roles keep their relative weight but sit lower in the
+// 256-colour ramp (highlight 24 is a deep blue, accent 161 a deep pink).
 const (
-	colorAccent    = "212" // focused border + cursor marker
-	colorBorder    = "240" // idle panel border
+	colorAccent    = "212" // focused border + cursor marker (dark bg)
+	colorBorder    = "240" // idle panel border (dark bg)
 	colorText      = "252"
 	colorDim       = "244" // key hint bar, secondary rows
 	colorHighlight = "81"  // current track / selected row
 	colorWarn      = "203" // sticky banner (session-expiry notices)
+
+	colorAccentLight    = "161"
+	colorBorderLight    = "244"
+	colorTextLight      = "235"
+	colorDimLight       = "242"
+	colorHighlightLight = "24"
+	colorWarnLight      = "160"
 )
 
 // Progress bar glyphs. All are single-cell so the bar's width arithmetic holds
@@ -95,7 +105,13 @@ type palette struct {
 	warn        lipgloss.Style
 }
 
-func newPalette(noColor bool) palette {
+// newPalette builds the style set for the terminal theme. "light" swaps in
+// darker foregrounds that stay legible on light backgrounds; anything else
+// ("dark", "") selects the default scheme for dark backgrounds.
+func newPalette(noColor bool, theme string) palette {
+	fg := func(c string) lipgloss.Style {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(c))
+	}
 	if noColor {
 		return palette{
 			noColor:     true,
@@ -107,13 +123,23 @@ func newPalette(noColor bool) palette {
 			warn:        lipgloss.NewStyle(),
 		}
 	}
+	if theme == "light" {
+		return palette{
+			border:      fg(colorBorderLight),
+			borderFocus: fg(colorAccentLight),
+			text:        fg(colorTextLight),
+			dim:         fg(colorDimLight),
+			highlight:   fg(colorHighlightLight),
+			warn:        fg(colorWarnLight),
+		}
+	}
 	return palette{
-		border:      lipgloss.NewStyle().Foreground(lipgloss.Color(colorBorder)),
-		borderFocus: lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)),
-		text:        lipgloss.NewStyle().Foreground(lipgloss.Color(colorText)),
-		dim:         lipgloss.NewStyle().Foreground(lipgloss.Color(colorDim)),
-		highlight:   lipgloss.NewStyle().Foreground(lipgloss.Color(colorHighlight)),
-		warn:        lipgloss.NewStyle().Foreground(lipgloss.Color(colorWarn)),
+		border:      fg(colorBorder),
+		borderFocus: fg(colorAccent),
+		text:        fg(colorText),
+		dim:         fg(colorDim),
+		highlight:   fg(colorHighlight),
+		warn:        fg(colorWarn),
 	}
 }
 
@@ -222,7 +248,7 @@ func (m *Model) View() string {
 		// be ANSI-free or the cut would leave an unterminated colour. Render
 		// it with the plain palette, then restore for the help box itself.
 		saved := m.pal
-		m.pal = newPalette(true)
+		m.pal = newPalette(true, "")
 		base := strings.Join(m.renderScreen(l), "\n")
 		m.pal = saved
 		return m.overlayHelp(base, l)
@@ -625,7 +651,7 @@ func songRowLine(t player.Track, idx, idxW int, isCursor bool, innerW int) strin
 // hintsBarLine is the one-line key hint strip from the plan, dimmed so it
 // reads as chrome rather than content.
 func (m *Model) hintsLine() string {
-	h := hintsBar
+	h := m.keys.hintsBar()
 	if m.opts.Verbose {
 		// Verbose mode earns its flag by showing live dispatch context.
 		h += fmt.Sprintf(" · panel %d · mode %s", m.focused, m.mode)
@@ -652,8 +678,9 @@ func (m *Model) statusLine() string {
 // overlayHelp centres the full keymap over the grid. The box is opaque and the
 // base was rendered plain, so cell splicing cannot break an escape sequence.
 func (m *Model) overlayHelp(base string, l layout) string {
+	rows := m.keys.helpRows()
 	keyW, descW := 0, 0
-	for _, r := range helpRows {
+	for _, r := range rows {
 		if w := cellWidth(r.keys); w > keyW {
 			keyW = w
 		}
@@ -670,8 +697,8 @@ func (m *Model) overlayHelp(base string, l layout) string {
 	}
 	innerW := boxW - borderLines
 
-	inner := make([]string, 0, len(helpRows))
-	for _, r := range helpRows {
+	inner := make([]string, 0, len(rows))
+	for _, r := range rows {
 		row := repeat(" ", helpBoxInnerPad) + padRight(truncate(r.keys, keyW), keyW) +
 			repeat(" ", helpBoxInnerPad) + truncate(r.desc, innerW-helpBoxInnerPad*2-keyW-helpBoxInnerPad)
 		inner = append(inner, row)

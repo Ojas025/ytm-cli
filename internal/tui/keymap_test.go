@@ -26,7 +26,10 @@ func newTestModel(t *testing.T) *Model {
 	t.Helper()
 	deps, cleanup := NewMockDeps()
 	t.Cleanup(cleanup)
-	m := newModel(deps, Options{NoColor: true})
+	m, err := newModel(deps, Options{NoColor: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	m.setSongs(testTracks, "test")
 	return m
 }
@@ -525,6 +528,87 @@ func TestHelpListsEveryDocumentedKey(t *testing.T) {
 	press(m, keyRune('?'))
 	if m.mode != modeNormal {
 		t.Errorf("mode = %v, want normal after closing help", m.mode)
+	}
+}
+
+// TestKeybindOverrides pins E4: a config-driven rebind changes the
+// dispatcher, the help overlay and the hint strip together — and a typo'd
+// action name is an error, never a silently dead key.
+func TestKeybindOverrides(t *testing.T) {
+	k, err := newKeymap().withOverrides(map[string]string{
+		"quit":      "Q",
+		"play":      "ctrl+p",
+		"nextTrack": "f9",
+	})
+	if err != nil {
+		t.Fatalf("withOverrides: %v", err)
+	}
+	if got := k.quit.Keys(); len(got) != 1 || got[0] != "Q" {
+		t.Fatalf("quit keys = %v, want [Q]", got)
+	}
+	if got := k.play.Keys(); len(got) != 1 || got[0] != "ctrl+p" {
+		t.Fatalf("play keys = %v, want [ctrl+p]", got)
+	}
+	// Untouched bindings keep their defaults.
+	if got := k.toggle.Keys(); len(got) != 1 || got[0] != " " {
+		t.Fatalf("toggle keys = %v, want default space", got)
+	}
+
+	// Help and hint strips derive from the live bindings.
+	rows := k.helpRows()
+	var playRow, quitRow string
+	for _, r := range rows {
+		switch r.desc {
+		case "play selected (replaces queue with list context)":
+			playRow = r.keys
+		case "quit":
+			quitRow = r.keys
+		}
+	}
+	if playRow != "ctrl+p" || quitRow != "Q" {
+		t.Fatalf("help rows = play %q, quit %q; want ctrl+p / Q", playRow, quitRow)
+	}
+	if h := k.hintsBar(); !strings.Contains(h, "ctrl+p play") {
+		t.Fatalf("hintsBar = %q, want ctrl+p play", h)
+	}
+
+	// Errors: unknown action and empty key list.
+	if _, err := newKeymap().withOverrides(map[string]string{"quitt": "Q"}); err == nil || !strings.Contains(err.Error(), "unknown action") {
+		t.Errorf("unknown action error = %v, want 'unknown action'", err)
+	}
+	if _, err := newKeymap().withOverrides(map[string]string{"quit": "  "}); err == nil || !strings.Contains(err.Error(), "no keys") {
+		t.Errorf("empty keys error = %v, want 'no keys'", err)
+	}
+}
+
+// TestQuitRebindReachesDispatcher checks the wiring end to end: after a
+// rebind, the old key stops quitting and the new one quits.
+func TestQuitRebindReachesDispatcher(t *testing.T) {
+	deps, cleanup := NewMockDeps()
+	defer cleanup()
+	m, err := newModel(deps, Options{Keybinds: map[string]string{"quit": "Q"}})
+	if err != nil {
+		t.Fatalf("newModel: %v", err)
+	}
+	if cmd := press(m, keyRune('q')); cmd != nil {
+		t.Error("q still quits after quit was rebound to Q")
+	}
+	cmd := press(m, keyRune('Q'))
+	if cmd == nil {
+		t.Fatal("Q did not quit after the rebind")
+	}
+	if _, ok := runCmd(t, cmd).(tea.QuitMsg); !ok {
+		t.Fatalf("Q produced %T, want tea.QuitMsg", runCmd(t, cmd))
+	}
+}
+
+// TestNewModelRejectsBadKeybind pins the error path: a config typo must
+// surface from newModel (and therefore tui.Run), not vanish.
+func TestNewModelRejectsBadKeybind(t *testing.T) {
+	deps, cleanup := NewMockDeps()
+	defer cleanup()
+	if _, err := newModel(deps, Options{Keybinds: map[string]string{"nope": "x"}}); err == nil {
+		t.Fatal("newModel accepted an unknown action name")
 	}
 }
 

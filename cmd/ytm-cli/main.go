@@ -12,6 +12,7 @@ import (
 	"os/exec"
 
 	"github.com/ojas/musicli/internal/app"
+	"github.com/ojas/musicli/internal/config"
 	"github.com/ojas/musicli/internal/tui"
 	"github.com/ojas/musicli/internal/ytmusic"
 	"github.com/spf13/cobra"
@@ -48,13 +49,22 @@ commands for auth, search, library browsing and playback control.`,
 		SilenceErrors: false,
 		// No subcommand → launch the TUI with the real wiring.
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Config is loaded here, not inside the TUI, so a malformed
+			// file fails fast with a line-numbered error instead of
+			// starting the UI with silently ignored settings.
+			cfg, err := config.Load()
+			if err != nil {
+				return err
+			}
 			application, err := app.Build(cmd.Context())
 			if err != nil {
 				return err
 			}
 			return tui.Run(tui.Options{
-				NoColor: g.noColor || os.Getenv("NO_COLOR") != "",
-				Verbose: g.verbose,
+				NoColor:  g.noColor || os.Getenv("NO_COLOR") != "",
+				Verbose:  g.verbose,
+				Theme:    cfg.Theme,
+				Keybinds: cfg.Keybinds,
 			}, application.Deps, application.Cleanup)
 		},
 	}

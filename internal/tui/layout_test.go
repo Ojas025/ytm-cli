@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/lipgloss"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 // renderAt sizes the window and returns one full frame. It is the single
@@ -90,7 +90,10 @@ func TestLayoutShowsQueueCount(t *testing.T) {
 func TestNoColorRendersPlainAscii(t *testing.T) {
 	deps, cleanup := NewMockDeps()
 	defer cleanup()
-	m := newModel(deps, Options{NoColor: true})
+	m, err := newModel(deps, Options{NoColor: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	m.setSongs(testTracks, "test")
 	view := renderAt(m, 80, 24)
 

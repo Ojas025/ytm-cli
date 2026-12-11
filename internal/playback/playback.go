@@ -34,10 +34,10 @@ const (
 // Usage/limit messages are constants so server answers and tests agree
 // byte-for-byte.
 const (
-	usageSeek     = "usage: seek <delta seconds>"
-	usageVol      = "usage: vol <0-100>"
-	errNoNext     = "no next track in queue"
-	errNoPrev     = "no previous track in queue"
+	usageSeek      = "usage: seek <delta seconds>"
+	usageVol       = "usage: vol <0-100>"
+	errNoNext      = "no next track in queue"
+	errNoPrev      = "no previous track in queue"
 	errNothingLike = "nothing to like: pass a video id or start playback"
 	errLikeUnwired = "like is not available: no handler wired into this instance"
 )

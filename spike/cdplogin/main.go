@@ -148,22 +148,22 @@ var cookieFetchURLs = []string{
 // and carry no session state. Service Worker is excluded for speed too —
 // cookies live in the cookie DB, not in SW storage.
 var warmExcludedDirs = map[string]bool{
-	"Cache":            true,
-	"Code Cache":       true,
-	"GPUCache":         true,
-	"Service Worker":   true,
-	"GrShaderCache":    true,
-	"ShaderCache":      true,
+	"Cache":             true,
+	"Code Cache":        true,
+	"GPUCache":          true,
+	"Service Worker":    true,
+	"GrShaderCache":     true,
+	"ShaderCache":       true,
 	"DawnGraphiteCache": true,
-	"DawnWebGPUCache":  true,
+	"DawnWebGPUCache":   true,
 }
 
 // warmExcludedFiles are singleton/lock files that must not carry over into
 // the copied profile (they point at the old browser instance).
 var warmExcludedFiles = map[string]bool{
-	"SingletonLock":    true,
-	"SingletonSocket":  true,
-	"SingletonCookie":  true,
+	"SingletonLock":      true,
+	"SingletonSocket":    true,
+	"SingletonCookie":    true,
 	"DevToolsActivePort": true,
 }
 

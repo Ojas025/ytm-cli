@@ -9,8 +9,8 @@ import (
 // Location inputs of the XDG cascade, named like internal/player's
 // equivalents so the two lookups stay obviously in step.
 const (
-	xdgRuntimeDirEnv  = "XDG_RUNTIME_DIR"
-	runtimeDirPattern = "/run/user/%d"
+	xdgRuntimeDirEnv   = "XDG_RUNTIME_DIR"
+	runtimeDirPattern  = "/run/user/%d"
 	fallbackRuntimeDir = "/tmp"
 )
 

@@ -88,7 +88,7 @@ func TestStreamResolverPropagatesResolveError(t *testing.T) {
 	}
 }
 
-func TestParseYtdlpLine(t *testing.T) {
+func TestParseYtdlpOutput(t *testing.T) {
 	cases := []struct {
 		name    string
 		in      string
@@ -97,24 +97,29 @@ func TestParseYtdlpLine(t *testing.T) {
 		wantDur float64
 		wantErr bool
 	}{
-		{name: "one line", in: "vid1\u001fhttps://x/1\u001f245\n", wantID: "vid1", wantURL: "https://x/1", wantDur: 245},
-		{name: "extra lines ignored", in: "vid1\u001fhttps://x/1\u001f10\nvid1\u001fhttps://x/2\u001f10\n", wantID: "vid1", wantURL: "https://x/1", wantDur: 10},
-		{name: "missing duration", in: "vid1\u001fhttps://x/1", wantID: "vid1", wantURL: "https://x/1"},
-		{name: "no url", in: "vid1\u001f", wantErr: true},
+		// The real layout: metadata line first (id␟duration), then -g's
+		// stream URL. %(url)s is NA before format selection, so the URL
+		// never appears on the template line (F2 canary finding).
+		{name: "metadata then url", in: "vid1\u001f245\nhttps://x/1\n", wantID: "vid1", wantURL: "https://x/1", wantDur: 245},
+		{name: "na url lines skipped", in: "vid1\u001f10\nNA\nhttps://x/2\n", wantID: "vid1", wantURL: "https://x/2", wantDur: 10},
+		{name: "missing duration tolerated", in: "vid1\u001fNA\nhttps://x/1\n", wantID: "vid1", wantURL: "https://x/1"},
+		{name: "no url", in: "vid1\u001f19\n", wantErr: true},
+		{name: "only non-https lines", in: "vid1\u001f19\nNA\n", wantErr: true},
 		{name: "empty output", in: "\n", wantErr: true},
-		{name: "plain url line (no template)", in: "https://x/1\n", wantErr: true},
+		{name: "plain url line (no metadata)", in: "https://x/1\n", wantErr: true},
+		{name: "malformed metadata line", in: "vid1\nhttps://x/1\n", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseYtdlpLine(tc.in)
+			got, err := parseYtdlpOutput(tc.in)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("parseYtdlpLine(%q) = %+v, want error", tc.in, got)
+					t.Fatalf("parseYtdlpOutput(%q) = %+v, want error", tc.in, got)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("parseYtdlpLine: %v", err)
+				t.Fatalf("parseYtdlpOutput: %v", err)
 			}
 			if got.VideoID != tc.wantID || got.URL != tc.wantURL || got.DurationS != tc.wantDur {
 				t.Fatalf("got %+v, want id=%s url=%s dur=%v", got, tc.wantID, tc.wantURL, tc.wantDur)

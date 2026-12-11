@@ -30,11 +30,18 @@ const (
 	// defaultResolveTimeout bounds one yt-dlp invocation so a hung network
 	// cannot pin a prefetch goroutine forever.
 	defaultResolveTimeout = 45 * time.Second
-	// resolveOutputTemplate is yt-dlp's --print layout: id, URL, duration
-	// separated by the ASCII unit separator, which cannot occur in a title.
-	resolveOutputTemplate = "%(id)s\u001f%(url)s\u001f%(duration)s"
+	// resolveOutputTemplate is yt-dlp's --print layout for the metadata
+	// line: id and duration separated by the ASCII unit separator (which
+	// cannot occur in a title). The URL is deliberately NOT in the
+	// template: %(url)s evaluates to NA before format selection — the real
+	// URL arrives on the following line from -g (caught by the F2 live
+	// canary).
+	resolveOutputTemplate = "%(id)s\u001f%(duration)s"
 	// fieldSep splits resolveOutputTemplate's fields.
 	fieldSep = "\u001f"
+	// resolveFormat selects a single audio-only format: the TUI never plays
+	// video, and one selected format keeps -g's output to one URL line.
+	resolveFormat = "bestaudio/best"
 )
 
 // Prefetcher resolves a track's playable stream URL ahead of time. Prefetch
@@ -144,10 +151,11 @@ func (r *StreamResolver) Peek(videoID string) (Track, bool) {
 	return e.track, true
 }
 
-// runYtdlp builds the production resolver. `-g` prints stream URLs; yt-dlp
-// normally emits one URL per format, but with the --print template only the
-// single best line survives, which is exactly the one mpv would pick too.
-// The URL itself never appears in error strings: it is a signed credential.
+// runYtdlp builds the production resolver. The `--print` template yields the
+// id␟duration metadata line; `-g` then prints the selected format's stream
+// URL on the next line. `-f bestaudio/best` keeps that to a single URL —
+// the audio stream the TUI would play anyway. The URL itself never appears
+// in error strings: it is a signed credential.
 func runYtdlp(bin string, timeout time.Duration, cookieFile string) resolveFunc {
 	return func(ctx context.Context, videoID string) (Track, error) {
 		if bin == "" {
@@ -158,8 +166,8 @@ func runYtdlp(bin string, timeout time.Duration, cookieFile string) resolveFunc 
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		args := []string{"--no-warnings", "--no-playlist", "-g",
-			"--print", resolveOutputTemplate}
+		args := []string{"--no-warnings", "--no-playlist",
+			"-f", resolveFormat, "-g", "--print", resolveOutputTemplate}
 		if cookieFile != "" {
 			args = append(args, "--cookies", cookieFile)
 		}
@@ -169,27 +177,38 @@ func runYtdlp(bin string, timeout time.Duration, cookieFile string) resolveFunc 
 		if err != nil {
 			return Track{}, fmt.Errorf("yt-dlp resolve %s: %w", videoID, err)
 		}
-		return parseYtdlpLine(string(out))
+		return parseYtdlpOutput(string(out))
 	}
 }
 
-// parseYtdlpLine reads one "id␟url␟duration" line. Trailing newlines from
-// yt-dlp are tolerated; a missing URL is an error (never echoed, since the
-// line contains the signed URL).
-func parseYtdlpLine(out string) (Track, error) {
-	line := strings.TrimSpace(out)
-	if i := strings.IndexByte(line, '\n'); i >= 0 {
-		line = strings.TrimSpace(line[:i])
-	}
-	fields := strings.Split(line, fieldSep)
-	if len(fields) < 2 || fields[0] == "" || fields[1] == "" {
+// parseYtdlpOutput reads the two-part result: line 1 is the id␟duration
+// template line, the following lines are stream URLs from -g (one per
+// selected format; bestaudio keeps it to one). A missing or non-https URL
+// is an error, and the URL is never echoed — it is a signed credential.
+func parseYtdlpOutput(out string) (Track, error) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 2 {
 		return Track{}, errors.New("prefetch: unexpected yt-dlp output (no url)")
 	}
-	t := Track{VideoID: fields[0], URL: fields[1]}
-	if len(fields) > 2 && fields[2] != "" {
-		if secs, err := strconv.ParseFloat(fields[2], 64); err == nil {
-			t.DurationS = secs
+	meta := strings.Split(lines[0], fieldSep)
+	if len(meta) < 2 || meta[0] == "" {
+		return Track{}, errors.New("prefetch: unexpected yt-dlp output (no metadata line)")
+	}
+	t := Track{VideoID: meta[0]}
+	if secs, err := strconv.ParseFloat(meta[1], 64); err == nil {
+		t.DurationS = secs
+	}
+	// Scan rather than trust position: -g may emit several format URLs, and
+	// only https lines are stream URLs.
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "https://") {
+			t.URL = line
+			break
 		}
+	}
+	if t.URL == "" {
+		return Track{}, errors.New("prefetch: yt-dlp returned no https url")
 	}
 	return t, nil
 }

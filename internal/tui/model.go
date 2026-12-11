@@ -16,11 +16,11 @@ import (
 // Panel indices. The plan numbers the focus keys0-3; these constants are the
 // single source of truth for both the keymap and the focus model.
 const (
-	panelSongs = 0
+	panelSongs      = 0
 	panelNowPlaying = 1
-	panelPlaylists = 2
-	panelQueue = 3
-	panelCount = 4
+	panelPlaylists  = 2
+	panelQueue      = 3
+	panelCount      = 4
 )
 
 // Timing and payload budgets, all named so the tests and the help text can
@@ -34,6 +34,10 @@ const (
 	backendTimeout = 10 * time.Second
 	// statusTTL is how long a transient toast stays on the status line.
 	statusTTL = 3 * time.Second
+	// bannerTTL is how long a sticky banner (session-expiry notices) stays.
+	// It outlives toasts because the user must have time to act on it —
+	// a 3-second window to read "run auth login" is not a window at all.
+	bannerTTL = 15 * time.Second
 
 	seekStepSeconds = 5.0
 	volumeStepPct   = 5
@@ -160,6 +164,12 @@ type Model struct {
 
 	status    string
 	statusSeq int
+
+	// banner is the sticky status message (I4): background-service notices
+	// such as session expiry render here with bannerTTL instead of the 3s
+	// toast window, and outrank m.status while set.
+	banner    string
+	bannerSeq int
 }
 
 // newModel wires a model around the supplied backends. Deps.Now is defaulted
@@ -169,16 +179,16 @@ func newModel(deps Deps, opts Options) *Model {
 		deps.Now = time.Now
 	}
 	m := &Model{
-		deps:         deps,
-		keys:         newKeymap(),
-		opts:         opts,
-		pal:          newPalette(opts.NoColor),
-		width:        defaultWidth,
-		height:       defaultHeight,
-		focused:      panelSongs,
-		songs:        songsState{loading: true, source: "library"},
-		playlists:    listState{loading: true},
-		localRepeat:  "off",
+		deps:        deps,
+		keys:        newKeymap(),
+		opts:        opts,
+		pal:         newPalette(opts.NoColor),
+		width:       defaultWidth,
+		height:      defaultHeight,
+		focused:     panelSongs,
+		songs:       songsState{loading: true, source: "library"},
+		playlists:   listState{loading: true},
+		localRepeat: "off",
 	}
 	m.refreshSnapshot()
 	if qs := m.queueSettings(); qs != nil {
@@ -197,18 +207,19 @@ func (m *Model) Init() tea.Cmd {
 // --- messages --------------------------------------------------------------
 
 type (
-	playbackEventMsg  struct{ ev player.Event }
-	playbackClosedMsg struct{}
-	noticeMsg         struct{ text string }
-	statusExpireMsg   struct{ seq int }
+	playbackEventMsg   struct{ ev player.Event }
+	playbackClosedMsg  struct{}
+	noticeMsg          struct{ text string }
+	statusExpireMsg    struct{ seq int }
+	bannerExpireMsg    struct{ seq int }
 	playlistsLoadedMsg struct {
 		items []ytmusic.Item
 		err   error
 	}
 	songsLoadedMsg struct {
-		tracks  []player.Track
-		source  string
-		err     error
+		tracks []player.Track
+		source string
+		err    error
 	}
 	playlistFetchedMsg struct {
 		name   string
@@ -287,14 +298,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.toast("playback event stream closed"))
 
 	case noticeMsg:
+		// Notices are the important channel (session expiry, control-socket
+		// takeover) — they get the sticky banner, not the 3s toast.
 		if msg.text != "" {
-			cmds = append(cmds, m.toast(msg.text))
+			cmds = append(cmds, m.setBanner(msg.text))
 		}
 		cmds = append(cmds, m.waitNotice())
 
 	case statusExpireMsg:
 		if msg.seq == m.statusSeq {
 			m.status = ""
+		}
+
+	case bannerExpireMsg:
+		if msg.seq == m.bannerSeq {
+			m.banner = ""
 		}
 
 	case playlistsLoadedMsg:
@@ -384,6 +402,18 @@ func (m *Model) toast(text string) tea.Cmd {
 	m.status = text
 	return tea.Tick(statusTTL, func(time.Time) tea.Msg {
 		return statusExpireMsg{seq: seq}
+	})
+}
+
+// setBanner posts a sticky status message that outlives ordinary toasts.
+// The sequence number stops an older tick from clearing a newer banner,
+// exactly as toast/statusExpireMsg do for the transient line.
+func (m *Model) setBanner(text string) tea.Cmd {
+	m.bannerSeq++
+	seq := m.bannerSeq
+	m.banner = text
+	return tea.Tick(bannerTTL, func(time.Time) tea.Msg {
+		return bannerExpireMsg{seq: seq}
 	})
 }
 

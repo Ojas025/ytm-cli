@@ -32,6 +32,43 @@ func TestStatusExpiresOnlyForLatestMessage(t *testing.T) {
 	}
 }
 
+// TestNoticeBecomesStickyBanner pins I4: background-service notices (session
+// expiry) render as a sticky banner that outranks toasts and expires only on
+// its own generation — never on an older tick's schedule.
+func TestNoticeBecomesStickyBanner(t *testing.T) {
+	m := newTestModel(t)
+	next, cmd := m.Update(noticeMsg{text: "session expired — run auth login"})
+	model := next.(*Model)
+	if model.banner != "session expired — run auth login" {
+		t.Fatalf("banner = %q, want the notice text", model.banner)
+	}
+	if cmd == nil {
+		t.Fatal("notice did not schedule a banner expiry")
+	}
+
+	// A toast arriving while the banner is live must not displace it.
+	model.toast("queued 3 tracks")
+	if got := model.statusLine(); !strings.Contains(got, "session expired") {
+		t.Fatalf("statusLine during banner = %q, want the banner", got)
+	}
+
+	// Stale expiry: an older banner's tick must not clear a newer one.
+	model.setBanner("second notice")
+	next, _ = model.Update(bannerExpireMsg{seq: 1})
+	if got := next.(*Model).banner; got != "second notice" {
+		t.Fatalf("stale expiry cleared the banner: %q", got)
+	}
+	next, _ = model.Update(bannerExpireMsg{seq: 2})
+	if got := next.(*Model).banner; got != "" {
+		t.Fatalf("banner = %q after its own expiry, want cleared", got)
+	}
+
+	// The toast set meanwhile is still intact underneath.
+	if got := next.(*Model).statusLine(); !strings.Contains(got, "queued 3 tracks") {
+		t.Fatalf("statusLine after banner expiry = %q, want the toast back", got)
+	}
+}
+
 // TestPlaybackEventRearmsSubscription checks the classic Bubble Tea event
 // loop: every playback event both refreshes the render cache and returns a
 // command that waits for the next one, so the stream is never dropped.

@@ -41,6 +41,7 @@ const (
 	colorText      = "252"
 	colorDim       = "244" // key hint bar, secondary rows
 	colorHighlight = "81"  // current track / selected row
+	colorWarn      = "203" // sticky banner (session-expiry notices)
 )
 
 // Progress bar glyphs. All are single-cell so the bar's width arithmetic holds
@@ -64,18 +65,18 @@ const (
 // Songs row geometry: the duration column collapses first on narrow panels,
 // then the artist column, so the title always keeps a usable width.
 const (
-	songCursorWidth           = 2
-	songIndexMinWidth         = 2
-	songArtistColWidth        = 19 // leading space + 18 cells of artist
-	songDurationWidth         = 5  // "m:ss", or "h:mm:ss" truncated
-	songDurationColWidth      = 6  // leading space + duration
-	songRowMinWidthForDur     = 40
-	songRowMinWidthForArtist  = 30
-	minTitleWidth             = 8
-	queueRowMinWidthForDur    = 24
-	helpBoxMaxWidth           = 72
-	helpBoxInnerPad           = 2
-	helpTitle                 = " Help "
+	songCursorWidth          = 2
+	songIndexMinWidth        = 2
+	songArtistColWidth       = 19 // leading space + 18 cells of artist
+	songDurationWidth        = 5  // "m:ss", or "h:mm:ss" truncated
+	songDurationColWidth     = 6  // leading space + duration
+	songRowMinWidthForDur    = 40
+	songRowMinWidthForArtist = 30
+	minTitleWidth            = 8
+	queueRowMinWidthForDur   = 24
+	helpBoxMaxWidth          = 72
+	helpBoxInnerPad          = 2
+	helpTitle                = " Help "
 )
 
 // boxChars are the six glyphs of a panel frame. NO_COLOR switches to ASCII so
@@ -91,6 +92,7 @@ type palette struct {
 	text        lipgloss.Style
 	dim         lipgloss.Style
 	highlight   lipgloss.Style
+	warn        lipgloss.Style
 }
 
 func newPalette(noColor bool) palette {
@@ -102,6 +104,7 @@ func newPalette(noColor bool) palette {
 			text:        lipgloss.NewStyle(),
 			dim:         lipgloss.NewStyle(),
 			highlight:   lipgloss.NewStyle(),
+			warn:        lipgloss.NewStyle(),
 		}
 	}
 	return palette{
@@ -110,6 +113,7 @@ func newPalette(noColor bool) palette {
 		text:        lipgloss.NewStyle().Foreground(lipgloss.Color(colorText)),
 		dim:         lipgloss.NewStyle().Foreground(lipgloss.Color(colorDim)),
 		highlight:   lipgloss.NewStyle().Foreground(lipgloss.Color(colorHighlight)),
+		warn:        lipgloss.NewStyle().Foreground(lipgloss.Color(colorWarn)),
 	}
 }
 
@@ -132,11 +136,11 @@ func (p palette) wrapBorder(s string, focused bool) string {
 // layout is the computed geometry for one render pass. View and the tests
 // both read it, so the numbers can never disagree.
 type layout struct {
-	width, height       int
-	leftW, rightW       int
-	contentH            int
+	width, height            int
+	leftW, rightW            int
+	contentH                 int
 	nowH, playlistsH, queueH int
-	showPlaylists       bool
+	showPlaylists            bool
 }
 
 // computeLayout derives every panel box from the terminal size. It is a pure
@@ -629,13 +633,18 @@ func (m *Model) hintsLine() string {
 	return m.pal.dim.Render(truncate(h, m.width))
 }
 
-// statusLine carries transient messages ("queued 3 tracks"). It is always
-// rendered — as an empty line when idle — so the layout never shifts.
+// statusLine carries transient messages ("queued 3 tracks") and sticky
+// banners (session expiry). It is always rendered — as an empty line when
+// idle — so the layout never shifts. While a banner is live it outranks the
+// toast: the banner is the message that must not be missed.
 func (m *Model) statusLine() string {
-	if m.status == "" {
-		return ""
+	switch {
+	case m.banner != "":
+		return m.pal.warn.Render(truncate(m.banner, m.width))
+	case m.status != "":
+		return m.pal.highlight.Render(truncate(m.status, m.width))
 	}
-	return m.pal.highlight.Render(truncate(m.status, m.width))
+	return ""
 }
 
 // --- Help overlay ----------------------------------------------------------

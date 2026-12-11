@@ -40,7 +40,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/chromedp/cdproto/network"
@@ -181,22 +180,22 @@ var warmProfileSubdir = map[string]string{
 // profile and carry no session state. Service Worker is excluded for
 // speed too — cookies live in the cookie DB, not in SW storage.
 var warmExcludedDirs = map[string]bool{
-	"Cache":            true,
-	"Code Cache":       true,
-	"GPUCache":         true,
-	"Service Worker":   true,
-	"GrShaderCache":    true,
-	"ShaderCache":      true,
+	"Cache":             true,
+	"Code Cache":        true,
+	"GPUCache":          true,
+	"Service Worker":    true,
+	"GrShaderCache":     true,
+	"ShaderCache":       true,
 	"DawnGraphiteCache": true,
-	"DawnWebGPUCache":  true,
+	"DawnWebGPUCache":   true,
 }
 
 // warmExcludedFiles are singleton/lock files that must not carry over
 // into the copied profile (they point at the old browser instance).
 var warmExcludedFiles = map[string]bool{
-	"SingletonLock":     true,
-	"SingletonSocket":   true,
-	"SingletonCookie":   true,
+	"SingletonLock":      true,
+	"SingletonSocket":    true,
+	"SingletonCookie":    true,
 	"DevToolsActivePort": true,
 }
 
@@ -872,8 +871,9 @@ func launchBrowser(bin, profileDir, pageURL string, debug bool) (*exec.Cmd, <-ch
 	cdpLogf("[launch] %s flags: %s", filepath.Base(bin), strings.Join(args[:len(args)-1], " "))
 	cmd := exec.Command(bin, args...)
 	// Own process group so cleanup can kill the browser and all its
-	// children without touching our own group.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// children without touching our own group (login_cdp_unix.go; no-op
+	// on Windows, which has no process groups).
+	setupProcGroup(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return nil, nil, err
@@ -910,13 +910,13 @@ func closeBrowser(profileDir string, cmd *exec.Cmd) {
 	}
 	if pid, ok := lockPID(profileDir); ok && pidAlive(pid) {
 		cdpLogf("[cleanup] spawned process exited earlier; stopping browser pid %d", pid)
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		_ = termPid(pid)
 		deadline := time.Now().Add(browserGracePeriod)
 		for time.Now().Before(deadline) && pidAlive(pid) {
 			time.Sleep(unlockPoll)
 		}
 		if pidAlive(pid) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			_ = killPid(pid)
 			time.Sleep(unlockPoll)
 		}
 	}
@@ -929,14 +929,7 @@ func stopBrowser(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	pgid, pgerr := syscall.Getpgid(cmd.Process.Pid)
-	signalGroup := func(sig syscall.Signal) error {
-		if pgerr == nil {
-			return syscall.Kill(-pgid, sig)
-		}
-		return cmd.Process.Signal(sig)
-	}
-	_ = signalGroup(syscall.SIGTERM)
+	_ = signalBrowser(cmd, false)
 
 	done := make(chan struct{})
 	go func() {
@@ -947,7 +940,7 @@ func stopBrowser(cmd *exec.Cmd) {
 	case <-done:
 		cdpLogf("[cleanup] browser stopped")
 	case <-time.After(browserGracePeriod):
-		_ = signalGroup(syscall.SIGKILL)
+		_ = signalBrowser(cmd, true)
 		<-done
 		cdpLogf("[cleanup] browser force-killed after grace period")
 	}
@@ -1011,9 +1004,9 @@ func pidAlive(pid int) bool {
 		}
 		return true
 	}
-	// No /proc entry (reaped, or non-Linux): fall back to signal 0.
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	// No /proc entry (reaped, or non-Linux): fall back to the OS probe
+	// (signal 0 on Unix, OpenProcess on Windows — see probePid).
+	return probePid(pid)
 }
 
 // waitProfileUnlocked waits for Chromium to release the profile

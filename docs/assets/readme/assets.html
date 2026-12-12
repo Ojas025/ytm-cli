@@ -1,0 +1,85 @@
+<!doctype html><meta charset="utf-8">
+<!--
+  Editable source for the README's generated assets.
+  Render with:  python3 <skill>/scripts/render.py docs/assets/readme/assets.html docs/assets/readme
+  Visual system: one accent (violet) + one secondary (pink), waveform/level-meter
+  motif from the player subject, sharp 2px corners with a 1px hairline border.
+-->
+<style>
+  @font-face{font-family:"Space Grotesk";src:url("SpaceGrotesk.woff2") format("woff2");font-weight:300 700;font-display:block}
+  @font-face{font-family:"JetBrains Mono";src:url("JetBrainsMono.woff2") format("woff2");font-weight:100 800;font-display:block}
+  :root{
+    --ink:#1B1420;--muted:#5B5162;--accent:#7C3AED;--accent2:#EC4899;
+    --line:#E4DCEF;--display:"Space Grotesk",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{--ink:#F4EFFA;--muted:#A99BB8;--accent:#C4B5FD;--accent2:#F9A8D4;--line:#2E2637}
+  }
+  body{margin:0;background:transparent;color:var(--ink);font-family:var(--display);
+       -webkit-font-smoothing:antialiased}
+  [data-asset]{box-sizing:border-box;margin:0 0 24px;width:880px}
+
+  /* Hero: wordmark, promise, waveform motif. */
+  .hero{padding:52px 40px 44px;text-align:center;border:1px solid var(--line);border-radius:2px}
+  .hero h1{font-size:76px;font-weight:700;margin:0;letter-spacing:-.03em}
+  .hero h1 .cli{color:var(--accent)}
+  .hero p{font-size:30px;line-height:1.35;color:var(--muted);margin:14px 0 0;font-weight:500}
+  .hero .kicker{font:600 28px var(--mono);letter-spacing:.14em;text-transform:uppercase;
+                color:var(--accent2);margin:0 0 18px}
+
+  /* Waveform motif: level-meter bars + playhead caret. */
+  .wave{display:flex;align-items:flex-end;justify-content:center;gap:7px;height:56px;margin-top:30px}
+  .wave i{display:block;width:9px;border-radius:1px;
+          background:linear-gradient(180deg,var(--accent2),var(--accent))}
+  .wave .head{width:3px;height:56px;background:var(--accent2);border-radius:1px;position:relative}
+  .wave .head::before{content:"";position:absolute;top:-9px;left:-5px;width:13px;height:13px;
+                      background:var(--accent2);border-radius:50%}
+
+  /* Section banners: one height, one type size, same hairline + accent tick. */
+  .heading{height:72px;display:flex;align-items:center;gap:18px;padding:0 26px;
+           border:1px solid var(--line);border-radius:2px;font-size:40px;font-weight:650;
+           letter-spacing:-.01em}
+  .heading .tick{display:flex;align-items:flex-end;gap:4px;height:30px}
+  .heading .tick i{display:block;width:6px;border-radius:1px;background:var(--accent)}
+  .heading .tick i:nth-child(2){background:var(--accent2)}
+
+  /* CTA button: mono label, waveform glyph, same shape rule. */
+  .button{height:60px;padding:0 30px;display:inline-flex;align-items:center;gap:16px;
+          border-radius:2px;background:var(--accent);color:#fff;
+          font:600 28px var(--mono);width:max-content}
+  .button .glyph{display:flex;align-items:flex-end;gap:3px;height:22px}
+  .button .glyph i{display:block;width:5px;background:#fff;border-radius:1px;opacity:.9}
+</style>
+
+<header class="hero" data-asset="hero"
+        data-alt="ytm-cli — YouTube Music in your terminal, with a violet-to-pink waveform motif">
+  <div class="kicker">terminal music player</div>
+  <h1>ytm<span class="cli">-cli</span></h1>
+  <p>YouTube Music, in your terminal — a panelled TUI and a scriptable CLI on one binary.</p>
+  <div class="wave" aria-hidden="true">
+    <i style="height:18px"></i><i style="height:34px"></i><i style="height:26px"></i>
+    <i style="height:46px"></i><i style="height:30px"></i><i style="height:52px"></i>
+    <i style="height:22px"></i><i style="height:40px"></i><span class="head"></span>
+    <i style="height:44px"></i><i style="height:24px"></i><i style="height:36px"></i>
+    <i style="height:20px"></i><i style="height:48px"></i><i style="height:28px"></i>
+    <i style="height:16px"></i>
+  </div>
+</header>
+
+<div class="heading" data-asset="heading-capabilities"
+     data-alt="Section heading: What it does">
+  <span class="tick" aria-hidden="true"><i style="height:14px"></i><i style="height:30px"></i><i style="height:20px"></i></span>
+  What it does
+</div>
+
+<div class="heading" data-asset="heading-quickstart"
+     data-alt="Section heading: Quick start">
+  <span class="tick" aria-hidden="true"><i style="height:30px"></i><i style="height:16px"></i><i style="height:24px"></i></span>
+  Quick start
+</div>
+
+<a name="get-started"></a>
+<div class="button" data-asset="button-start" data-alt="Button: Get started">
+  <span class="glyph" aria-hidden="true"><i style="height:10px"></i><i style="height:18px"></i><i style="height:14px"></i></span>
+  Get started
+</div>

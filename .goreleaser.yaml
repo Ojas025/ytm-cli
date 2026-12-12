@@ -1,17 +1,11 @@
-# GoReleaser config (F1). Validate with `make release-check`, build offline
-# artifacts with `make snapshot`. Publishing sections are skip_upload until
-# the repo has a git remote plus a homebrew-tap repo and an AUR package —
-# the formula/PKGBUILD still land in dist/ so they can be pushed manually.
 version: 2
 
 project_name: ytm-cli
 
-# Explicit release coordinates: goreleaser's SCM pipeline refuses to run
-# without them, and this checkout has no git remote yet.
 release:
   github:
-    owner: ojas
-    name: musicli
+    owner: Ojas025
+    name: ytm-cli
 
 builds:
   - id: ytm-cli
@@ -28,8 +22,6 @@ builds:
       - arm64
     flags:
       - -trimpath
-    # main.version is the only injected symbol (cmd/ytm-cli/main.go);
-    # -s -w strips symbol table + DWARF to keep downloads small.
     ldflags:
       - -s -w -X main.version={{.Version}}
     mod_timestamp: "{{ .CommitTimestamp }}"
